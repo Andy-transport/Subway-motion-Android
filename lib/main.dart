@@ -121,6 +121,18 @@ const Map<String, List<String>> _cityNames = {
   'wx': ['无锡', '無錫', 'Wuxi'],
   'ly': ['洛阳', '洛陽', 'Luoyang'],
   'gz': ['广州', '廣州', 'Guangzhou'],
+  'nj': ['南京', '南京', 'Nanjing'],
+  'wh': ['武汉', '武漢', 'Wuhan'],
+  'hz': ['杭州', '杭州', 'Hangzhou'],
+  'zz': ['郑州', '鄭州', 'Zhengzhou'],
+  'xa': ['西安', '西安', 'Xi’an'],
+  'su': ['苏州', '蘇州', 'Suzhou'],
+  'hf': ['合肥', '合肥', 'Hefei'],
+  'jn': ['济南', '濟南', 'Jinan'],
+  'cs': ['长沙', '長沙', 'Changsha'],
+  'fz': ['福州', '福州', 'Fuzhou'],
+  'km': ['昆明', '昆明', 'Kunming'],
+  'nc': ['南昌', '南昌', 'Nanchang'],
 };
 
 const List<String> _searchLabels = ['搜车站', '搜車站', 'Search stations'];
@@ -145,6 +157,18 @@ const Map<String, Color> _cityAccents = {
   'wx': Color(0xFFEE2737), // 无锡 (.wx-theme accent in template.html)
   'ly': Color(0xFFC4608C), // 洛阳 (.ly-theme accent in template.html)
   'gz': Color(0xFFBBA32E), // 广州 (.gz-theme button accent in template.html)
+  'nj': Color(0xFF009ACE), // 南京 (.nj-theme search gradient top in template.html)
+  'wh': Color(0xFF0067A4), // 武汉 (.wh-theme search gradient top in template.html)
+  'hz': Color(0xFFDF4661), // 杭州 (.hz-theme search gradient top in template.html)
+  'zz': Color(0xFFE60012), // 郑州 (.zz-theme search gradient top in template.html)
+  'xa': Color(0xFF0077C8), // 西安 (.xa-theme search gradient top in template.html)
+  'su': Color(0xFF64B735), // 苏州 (.su-theme search gradient top in template.html)
+  'hf': Color(0xFFE71F24), // 合肥 (.hf-theme search gradient top in template.html)
+  'jn': Color(0xFF0079C3), // 济南 (.jn-theme search gradient top in template.html)
+  'cs': Color(0xFFE60012), // 长沙 (.cs-theme search gradient top in template.html)
+  'fz': Color(0xFFCB333B), // 福州 (.fz-theme search gradient top in template.html)
+  'km': Color(0xFFDA322A), // 昆明 (.km-theme search gradient top in template.html)
+  'nc': Color(0xFFE60039), // 南昌 (.nc-theme search gradient top in template.html)
 };
 
 // Transit-app store jump: the web page's openTransitApp() knows each

@@ -112,8 +112,13 @@ def remove_balanced(text: str, start_marker: str, tag: str = "div") -> str:
 # 功能）, so from that build on there is nothing to strip — tolerate
 # the markers being absent, but still assert absence afterwards so
 # a page that brings Siri back in another shape fails loudly.
+# 26H04+ change: the rows now open via openSubPage('showSiriSub')
+# instead of showSiriSub = true, and 26H05/H06 restored the Siri
+# page — so both markers must be handled.
 if '<div class="more-row" @click="showSiriSub = true">' in html:
     html = remove_balanced(html, '<div class="more-row" @click="showSiriSub = true">')
+if '<div class="more-row" @click="openSubPage(\'showSiriSub\')">' in html:
+    html = remove_balanced(html, '<div class="more-row" @click="openSubPage(\'showSiriSub\')">')
 # 2. The Siri sub-page itself. Its class list has changed before
 # ("more-sub" -> "more-sub more-sub-siri"), so anchor on the v-show
 # attribute and take the enclosing <div ...> as the marker.
@@ -125,6 +130,7 @@ if anchor != -1:
     html = remove_balanced(html, html[div_start:div_end + 1])
 
 assert "showSiriSub = true" not in html, "Siri row still present"
+assert "openSubPage('showSiriSub')" not in html, "Siri row still present (openSubPage form)"
 assert 'v-show="showSiriSub"' not in html, "Siri sub-page still present"
 
 # 3. Displayed version -> Android version. Since 26C100 the version is an
@@ -146,7 +152,9 @@ head, tail = html[:rn], html[rn:]
 tail, n_top = re.subn(r"\{ v: '[^']+'", "{ v: '" + ANDROID_VERSION + "'", tail, count=1)
 assert n_top == 1, "latest releaseNotes entry not retitled"
 html = head + tail
-row = html.find("showWhatsNewSub = true")
+row = html.find("openSubPage('showWhatsNewSub')")
+if row == -1:
+    row = html.find("showWhatsNewSub = true")
 assert row != -1, "What's New row not found"
 val = html.find('<span class="more-row-value">', row)
 assert val != -1, "What's New row value not found"
