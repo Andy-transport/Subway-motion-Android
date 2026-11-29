@@ -14,8 +14,11 @@ source repo is never modified):
      its About / What's New spots; Android shows its own.
   3. Store jump: openTransitApp()'s browser fallback opens the Apple
      App Store page. Replace it with a call to the Flutter shell's
-     'openStore' handler, which opens the same transit app in the
-     phone's own app store (Xiaomi / OPPO / vivo / default store).
+     'openStore' handler, passing 'city:id' so the shell can tell
+     Wuxi and Fuzhou apart - the template gives both the same Apple
+     id 1213366120 (both apps are called 码上行). The handler opens
+     the same transit app in the phone's own app store (Xiaomi /
+     OPPO / vivo / default store).
   5. Structure feature: KEPT since 2026-11-23 (the user reversed the
      2026-11-22 exclusion after tapping the Settings '车站结构' row
      into the dead panel the old strip left behind: '安卓那个结构图
@@ -33,9 +36,9 @@ source repo is never modified):
      document-start user scripts, so the shim ships inside the page:
      it defines window._metroSystemLang (from navigator.language, the
      same Hans/Hant/en mapping the old Dart shim computed from the OS
-     locale) and window._metroIsPad = false, and forwards the four
+     locale) and window._metroIsPad = false, and forwards the five
      webkit message handlers the page checks for (tabChanged /
-     cityChanged / themeState / langChanged) plus the
+     cityChanged / themeState / langChanged / openURL) plus the
      flutter_inappwebview.callHandler surface (used by the patched
      openStore jump) to the shell's JavaScript channels of the same
      names, JSON-encoding each message. cityMenu is deliberately NOT
@@ -69,6 +72,17 @@ source repo is never modified):
      the tester swap is skipped with a loud note - the delivery
      verification must then not claim the codes are in.
 
+  11. Airline apps + 12306 off the Apple Store (2026-11-29, #34):
+      AIRLINE_APPS' 13 Apple Store URLs become market:// intents
+      with each airline's verified Android package, and the 12306
+      fallback becomes market://details?id=com.MobileTicket (the
+      cn.12306:// scheme is still tried first). The shim also defines
+      the openURL webkit handler, so the page's openExternal() posts
+      to the shell's openURL channel, which opens the URL / scheme
+      externally and falls back to the fallback URL, then to the app's
+      应用宝 page (see lib/main.dart). All 13 packages were verified
+      2026-11-29 (Xiaomi store / 应用宝 / APKPure) - same rule as the
+      transit packages, never invent one.
 Fails loudly if an expected block is not found, so a future web-core
 change cannot silently ship the Siri UI or the iOS version again.
 """
@@ -162,10 +176,46 @@ end = html.find("</span>", val)
 html = html[:val] + '<span class="more-row-value">' + ANDROID_VERSION + html[end:]
 
 # 4. Store jump -> Flutter 'openStore' handler (see header, item 3).
+# Pass 'city:id': Wuxi and Fuzhou share Apple id 1213366120 in the
+# template, so the id alone cannot tell them apart (lib/main.dart
+# looks the city up first). This line sits inside openTransitApp(),
+# so this.city is the Vue component's current city.
 old_open = "window.open('https://apps.apple.com/cn/app/id' + id, '_blank');"
-new_open = "if (window.flutter_inappwebview) { window.flutter_inappwebview.callHandler('openStore', id); }"
+new_open = "if (window.flutter_inappwebview) { window.flutter_inappwebview.callHandler('openStore', this.city + ':' + id); }"
 assert html.count(old_open) == 1, "openTransitApp App Store fallback not found exactly once"
 html = html.replace(old_open, new_open)
+
+# 11. Airline apps + 12306 off the Apple Store (see header, item 11).
+# AIRLINE_APPS carries one Apple Store URL per airline; each becomes
+# a market:// intent for the verified Android package (all verified
+# 2026-11-29: Xiaomi store / 应用宝 / APKPure - same rule as the
+# transit packages in lib/main.dart, never invent one). The 12306
+# fallback becomes the market:// intent for com.MobileTicket; its
+# cn.12306:// scheme stays first.
+AIRLINE_PACKAGES = {
+    '361964929': 'com.rytong.airchina',  # 中国国航
+    '419275564': 'com.rytong.ceair',  # 东方航空
+    '460310138': 'com.csair.mbp',  # 南方航空
+    '465617429': 'com.rytong.hnair',  # 海南航空
+    '903408156': 'com.ecommerce.xmnair',  # 厦门航空
+    '1396362214': 'com.bw30.zsch',  # 四川航空
+    '460033035': 'com.china3s.android',  # 春秋航空
+    '639531062': 'org.zywx.wbpalmstar.widgetone.uex11296876',  # 吉祥航空
+    '437502959': 'com.huicent',  # 山东航空
+    '437741433': 'com.air.sz',  # 深圳航空
+    '1048828178': 'cn.loongair.loongairapp',  # 长龙航空
+    '1441284761': 'com.huicent.ns',  # 河北航空
+    '1632863748': 'com.tibet.airlines',  # 西藏航空
+}
+for _aid, _pkg in AIRLINE_PACKAGES.items():
+    _old = f"'https://apps.apple.com/cn/app/id{_aid}'"
+    assert html.count(_old) == 1, f"airline App Store URL not found exactly once: {_aid}"
+    html = html.replace(_old, f"'market://details?id={_pkg}'")
+_old_12306 = "'https://apps.apple.com/cn/app/id564818797'"
+assert html.count(_old_12306) == 1, "12306 App Store fallback not found exactly once"
+html = html.replace(_old_12306, "'market://details?id=com.MobileTicket'")
+assert "apps.apple.com" not in html, "Apple Store URLs still present"
+print("airlines + 12306: 13 airline URLs + 12306 fallback -> market:// intents")
 
 # 5. Structure feature: kept (see header, item 5). Only the web
 # tab-bar entry is removed when present (pre-26E115 pages carried
@@ -311,7 +361,7 @@ SHIM = """<script>
   window._metroIsPad = false;
   window.webkit = window.webkit || {};
   window.webkit.messageHandlers = window.webkit.messageHandlers || {};
-  ['tabChanged', 'cityChanged', 'themeState', 'langChanged'].forEach(function (n) {
+  ['tabChanged', 'cityChanged', 'themeState', 'langChanged', 'openURL'].forEach(function (n) {
     window.webkit.messageHandlers[n] = { postMessage: function (m) { send(n, m); } };
   });
   window.flutter_inappwebview = {
