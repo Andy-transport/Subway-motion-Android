@@ -36,13 +36,24 @@ source repo is never modified):
      document-start user scripts, so the shim ships inside the page:
      it defines window._metroSystemLang (from navigator.language, the
      same Hans/Hant/en mapping the old Dart shim computed from the OS
-     locale) and window._metroIsPad = false, and forwards the five
+     locale) and window._metroIsPad = false, and forwards the seven
      webkit message handlers the page checks for (tabChanged /
-     cityChanged / themeState / langChanged / openURL) plus the
+     cityChanged / themeState / langChanged / openURL /
+     requestLocation / requestLocationPermission) plus the
      flutter_inappwebview.callHandler surface (used by the patched
      openStore jump) to the shell's JavaScript channels of the same
      names, JSON-encoding each message. cityMenu is deliberately NOT
      defined - its presence is how the page detects the iOS shell.
+     requestLocation / requestLocationPermission (#36, Android
+     2026-11-29) are the native location bridge: the page posts
+     there for its nearby-stations / Home City flows and for the
+     launch-time permission-state query, instead of HTML5
+     geolocation whose WebView prompt callback never raises the
+     system dialog on the user's Xiaomi 15 Ultra (Android 16).
+     The shell implements both channels (lib/main.dart) - keep
+     this shim list in sync with the channels registered there,
+     or the page posts into the void and the nearby spinner never
+     resolves.
   7. City capsule fallback: showCityMenu() posts to the iOS shell's
      cityMenu handler when present; its no-handler fallback is a
      legacy two-city toggle (toggleCity: Beijing <-> Shenyang, from
@@ -287,8 +298,10 @@ _dc_new = (
     "\t\t\t\t\t\t// Android (strip): the native shell bundles every\n"
     "\t\t\t\t\t\t// city's map as a raster, so a city switch never\n"
     "\t\t\t\t\t\t// waits for the page-level SVG download. Kick the\n"
-    "\t\t\t\t\t\t// fetch off (it fills the page pane when it lands)\n"
-    "\t\t\t\t\t\t// and switch at once.\n"
+    "\t\t\t\t\t\t// fetch off and switch at once \u2014 the page pane is\n"
+    "\t\t\t\t\t\t// filled later, on the map tab, by fillMapPane()\n"
+    "\t\t\t\t\t\t// (#36: a landing must never parse a multi-MB SVG\n"
+    "\t\t\t\t\t\t// under the page the user is actually on).\n"
     "\t\t\t\t\t\tthis.ensureMap(key);\n"
     "\t\t\t\t\t\tif (this.city !== key) this.switchCityKeepSettings(key);\n"
     "\t\t\t\t\t\treturn Promise.resolve(true);\n"
@@ -361,7 +374,12 @@ SHIM = """<script>
   window._metroIsPad = false;
   window.webkit = window.webkit || {};
   window.webkit.messageHandlers = window.webkit.messageHandlers || {};
-  ['tabChanged', 'cityChanged', 'themeState', 'langChanged', 'openURL'].forEach(function (n) {
+  // requestLocation / requestLocationPermission (#36): the page's
+  // nearby-stations flow checks for these webkit handlers first
+  // (iOS parity) — the shell implements both as JavaScript channels
+  // (lib/main.dart _requestLocation / _reportLocPerm). Keep this list
+  // in sync with the channels registered there.
+  ['tabChanged', 'cityChanged', 'themeState', 'langChanged', 'openURL', 'requestLocation', 'requestLocationPermission'].forEach(function (n) {
     window.webkit.messageHandlers[n] = { postMessage: function (m) { send(n, m); } };
   });
   window.flutter_inappwebview = {

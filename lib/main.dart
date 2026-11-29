@@ -28,7 +28,7 @@
 // NOT provide cityMenu, so the page stays in its own-UI mode (web city
 // menu, web search, web settings). The packaging step bakes a small
 // shim into the page (tools/strip_apple_features.py) that defines
-// window._metroSystemLang / window._metroIsPad and forwards five
+// window._metroSystemLang / window._metroIsPad and forwards seven
 // webkit handlers plus the 'openStore' callHandler to JavaScript
 // channels of the same names registered below:
 //   tabChanged  -> keep the Flutter glass tab bar in sync
@@ -38,6 +38,12 @@
 //   openStore   -> open a transit app in the phone's own app store
 //   openURL     -> open an external URL / app scheme (airlines,
 //                  12306, Douyin, GitHub) outside the WebView
+//   requestLocation -> native one-shot location fix for the page's
+//                  nearby-stations / Home City flows (permission
+//                  + fix here, result back via showNearbyStations /
+//                  nearbyError); requestLocationPermission answers
+//                  the page's launch-time permission-state query
+//                  (locPermStatus) without prompting
 // Siri / Apple Intelligence: the Android build strips the Siri
 // Shortcuts settings row and sub-page from the web page at packaging
 // time, and no addShortcut channel exists here.
@@ -52,6 +58,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -422,6 +429,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           final v = _decodeMessage(message.message);
           unawaited(_openExternal(v));
         },
+      )
+      ..addJavaScriptChannel(
+        'requestLocation',
+        onMessageReceived: (message) {
+          unawaited(_requestLocation());
+        },
+      )
+      ..addJavaScriptChannel(
+        'requestLocationPermission',
+        onMessageReceived: (message) {
+          unawaited(_reportLocPerm());
+        },
       );
     final platform = _web.platform;
     if (platform is AndroidWebViewController) {
@@ -642,6 +661,94 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  // Location (Android #36, 2026-11-29): the web core's nearby-stations
+  // flow first looks for a native 'requestLocation' webkit handler
+  // (the iOS shell provides one); the Android shim defines it too
+  // (tools/strip_apple_features.py), so the page posts here instead
+  // of using HTML5 geolocation. The old HTML5 path depended on the
+  // WebView geolocation prompt callback requesting the Android
+  // permission from inside the callback - on the user's Xiaomi 15
+  // Ultra (Android 16) that request never raises the system dialog
+  // (once denied, Android stops showing it and the permission can
+  // only be changed in App Settings), so the page could only show
+  // its "enable in Settings" message - whose "go to Settings"
+  // button was itself dead (openExternal('app-settings') had no
+  // handler, see _openExternal). The native bridge fixes both: the
+  // permission is requested from a clean Flutter-side user gesture,
+  // one fix is fetched here and handed back through the page's own
+  // showNearbyStations(lat, lng) / nearbyError(msg) callbacks (which
+  // also route the Home City recommendation flow via _locPurpose),
+  // and a permanently-denied grant is reported honestly instead of
+  // hanging the spinner. Position data is used only on-device for
+  // the nearest-station computation and is never sent anywhere.
+  Future<void> _requestLocation() async {
+    void error(String msg) {
+      unawaited(
+        _web
+            .runJavaScript(
+              'window.metroApp && window.metroApp.nearbyError('
+              '${jsonEncode(msg)})',
+            )
+            .catchError((Object _) {}),
+      );
+    }
+
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        error('请先开启系统定位服务');
+        return;
+      }
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        error('需要定位权限才能查找附近车站，请在系统设置中开启');
+        return;
+      }
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 10),
+        ),
+      );
+      unawaited(
+        _web
+            .runJavaScript(
+              'window.metroApp && window.metroApp.showNearbyStations('
+              '${pos.latitude}, ${pos.longitude})',
+            )
+            .catchError((Object _) {}),
+      );
+    } catch (_) {
+      // No fix (no Play Services on some China-ROM Xiaomis, GPS
+      // timeout, ...): report it through the page's own error path
+      // instead of leaving the nearby spinner running. The page
+      // falls back to its manual list.
+      error('无法获取位置，请检查定位服务与权限');
+    }
+  }
+
+  // Answer the page's launch-time permission query (queryLocPerm):
+  // report the current state without prompting, so the Settings
+  // 定位 row shows the right state. Called on launch; never
+  // requests anything.
+  Future<void> _reportLocPerm() async {
+    final status = await Permission.location.status;
+    final state = status.isGranted
+        ? 'granted'
+        : (status.isPermanentlyDenied ? 'denied' : 'unknown');
+    unawaited(
+      _web
+          .runJavaScript(
+            'window.metroApp && window.metroApp.locPermStatus('
+            '${jsonEncode(state)})',
+          )
+          .catchError((Object _) {}),
+    );
+  }
+
   // Open an external URL / app scheme outside the WebView. The page's
   // openExternal() posts {url, fallback} here once the shim defines
   // the openURL handler: airline apps and 12306 (the strip patch
@@ -656,6 +763,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (message is! Map) return;
     final url = message['url']?.toString() ?? '';
     final fallback = message['fallback']?.toString() ?? '';
+    // 'app-settings' (Android #36, 2026-11-29): the page's Settings
+    // 定位 row and the map's location message use this pseudo-URL
+    // to open the app's system Settings page (where the location
+    // permission lives on Android). url_launcher cannot open it -
+    // the bare scheme fails silently, which is why the row "点不开"
+    // and the permission prompt "无法拉起" on the user's Xiaomi 15
+    // Ultra: the only recovery path was dead. Route it to the
+    // system's app-settings screen instead.
+    if (url == 'app-settings') {
+      try {
+        await openAppSettings();
+      } catch (_) {}
+      return;
+    }
     if (url.startsWith('data:')) return;
     final candidates = <String>[];
     if (url.isNotEmpty) candidates.add(url);

@@ -24,6 +24,14 @@ dependencies:
   # device (2026-11-22).
   file_picker: ^8.1.2
   permission_handler: ^11.3.1
+  # Location (Android #36, 2026-11-29): the native location bridge
+  # for the page's nearby-stations flow - the WebView geolocation
+  # prompt callback never raises the system permission dialog on
+  # the user's Xiaomi 15 Ultra (Android 16), so the permission is
+  # requested here from a clean Flutter-side user gesture and the
+  # fix is handed back to the page. See lib/main.dart
+  # _requestLocation.
+  geolocator: ^14.1.2
   url_launcher: ^6.3.1
   device_info_plus: ^11.3.0
 
