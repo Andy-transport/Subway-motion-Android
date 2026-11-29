@@ -28,7 +28,7 @@
 // NOT provide cityMenu, so the page stays in its own-UI mode (web city
 // menu, web search, web settings). The packaging step bakes a small
 // shim into the page (tools/strip_apple_features.py) that defines
-// window._metroSystemLang / window._metroIsPad and forwards four
+// window._metroSystemLang / window._metroIsPad and forwards five
 // webkit handlers plus the 'openStore' callHandler to JavaScript
 // channels of the same names registered below:
 //   tabChanged  -> keep the Flutter glass tab bar in sync
@@ -36,6 +36,8 @@
 //   themeState  -> switch the glass bar between light / dark glass
 //   langChanged -> relabel the glass bar (zh-Hans / zh-Hant / en)
 //   openStore   -> open a transit app in the phone's own app store
+//   openURL     -> open an external URL / app scheme (airlines,
+//                  12306, Douyin, GitHub) outside the WebView
 // Siri / Apple Intelligence: the Android build strips the Siri
 // Shortcuts settings row and sub-page from the web page at packaging
 // time, and no addShortcut channel exists here.
@@ -177,9 +179,16 @@ const Map<String, Color> _cityAccents = {
 // that id (tools/strip_apple_features.py). Apple id -> Android
 // package name. Every package name was verified against a real store
 // / listing page on 2026-11-20 (Xiaomi store, APKPure, 360, listing
-// mirrors) - do not add or change one without a source. Chengdu note:
+// mirrors) - do not add or change one without a source. The 16
+// entries added 2026-11-29 (12 new cities + tj/wx/ly/gz) were
+// verified the same way (Xiaomi store, 应用宝, APKPure) on 2026-11-29.
+// Chengdu note:
 // cderg.cocc.cocc_cdids is the official 成都地铁; com.zhongren.
 // metrochengdu is a third-party app.
+// Wuxi/Fuzhou note: the template gives both cities the SAME Apple id
+// (1213366120 - both apps are called 码上行), so the id below can
+// only name one of them (Wuxi's, the original); Fuzhou is resolved
+// by city in _transitPackagesByCity, which _openStore checks first.
 const Map<String, String> _transitPackages = {
   '1071038870': 'cn.com.bmac.nfc', // 北京一卡通
   '1441271928': 'com.nsmetro.shengjingtong', // 盛京通
@@ -194,6 +203,31 @@ const Map<String, String> _transitPackages = {
   '1303414976': 'cderg.cocc.cocc_cdids', // 成都地铁
   '1373547573': 'com.sdjictec.qdmetro', // 青岛地铁
   '6444716093': 'com.bwton.sjzmetro', // 石慧行（石家庄）
+  '1445111714': 'com.bwton.tjmetro', // 天津地铁 (2026-11-29)
+  '1213366120': 'cn.com.thit.wxmetro', // 码上行（无锡）(2026-11-29; shared id, see note above)
+  '1533912596': 'com.bwton.msx.lyb', // 洛易行（洛阳）(2026-11-29)
+  '580097761': 'com.infothinker.gzmetro', // 广州地铁官方APP (2026-11-29)
+  '1600886078': 'com.njmetro.njb', // 与宁同行（南京）(2026-11-29)
+  '1121139634': 'com.wimetro.iafc', // Metro新时代（武汉）(2026-11-29)
+  '1131121104': 'com.dtdream.hzmetro', // 杭州地铁 (2026-11-29)
+  '1451953437': 'org.zzmetro.eticket', // 商易行（郑州）(2026-11-29)
+  '1325483350': 'com.ixiaoma.xiansubway', // 西安地铁 (2026-11-29)
+  '1444380764': 'com.bwton.szfreego', // 苏e行（苏州）(2026-11-29)
+  '1305647279': 'com.hfgdjt.hfmetro', // 合肥轨道 (2026-11-29)
+  '1450891769': 'com.chinasofti.shanghaihuateng.jnmetroapp', // 济南地铁 (2026-11-29)
+  '1437869733': 'com.chinasofti.shanghaihuateng.metroapp', // 长沙地铁 (2026-11-29)
+  '1567723215': 'com.bwton.msx.kmdt', // 昆明地铁APP (2026-11-29)
+  '1434799948': 'com.bwton.msx.ncb', // 鹭鹭行（南昌）(2026-11-29)
+};
+
+// City-keyed transit packages, checked before _transitPackages.
+// Only the cities whose Apple id collides in the template need it:
+// Wuxi and Fuzhou share id 1213366120 (see note above), so the strip
+// patch passes 'city:id' and the city decides. Verified 2026-11-29
+// (应用宝 / APKPure), same rule as the rest.
+const Map<String, String> _transitPackagesByCity = {
+  'wx': 'cn.com.thit.wxmetro', // 码上行（无锡）
+  'fz': 'com.bwton.msx.fzb', // 码上行（福州）
 };
 
 String _systemLangCode() {
@@ -374,6 +408,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           final v = _decodeMessage(message.message);
           _openStore(v.toString());
         },
+      )
+      ..addJavaScriptChannel(
+        'openURL',
+        onMessageReceived: (message) {
+          final v = _decodeMessage(message.message);
+          unawaited(_openExternal(v));
+        },
       );
     final platform = _web.platform;
     if (platform is AndroidWebViewController) {
@@ -544,9 +585,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // vivomarket://, any other brand -> the generic market:// intent,
   // which the phone's default store answers. If the vendor scheme
   // fails, fall back to the generic market intent, then to the app's
-  // 应用宝 web page.
-  Future<void> _openStore(String appleId) async {
-    final pkg = _transitPackages[appleId];
+  // 应用宝 web page. The strip patch passes 'city:appleId'
+  // (tools/strip_apple_features.py); a bare Apple id from an older
+  // page still works. The city is checked first: Wuxi and Fuzhou
+  // share one Apple id in the template (see _transitPackagesByCity).
+  Future<void> _openStore(String cityAndId) async {
+    var city = '';
+    var appleId = cityAndId;
+    final sep = cityAndId.indexOf(':');
+    if (sep >= 0) {
+      city = cityAndId.substring(0, sep);
+      appleId = cityAndId.substring(sep + 1);
+    }
+    final pkg = _transitPackagesByCity[city] ?? _transitPackages[appleId];
     if (pkg == null) return;
     var brand = '';
     try {
@@ -582,6 +633,42 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         mode: LaunchMode.externalApplication,
       );
     } catch (_) {}
+  }
+
+  // Open an external URL / app scheme outside the WebView. The page's
+  // openExternal() posts {url, fallback} here once the shim defines
+  // the openURL handler: airline apps and 12306 (the strip patch
+  // rewrites their Apple Store URLs to market:// intents - the
+  // cn.12306:// scheme is still tried first), Douyin author profiles
+  // (scheme first, https fallback), the GitHub repo link, PDF links.
+  // Tries the URL, then the fallback; a market:// URL no store
+  // answers falls back to the app's 应用宝 web page. data: URLs (the
+  // structure PDF export) have no external handler - leave them
+  // alone, as the WebView did before.
+  Future<void> _openExternal(Object? message) async {
+    if (message is! Map) return;
+    final url = message['url']?.toString() ?? '';
+    final fallback = message['fallback']?.toString() ?? '';
+    if (url.startsWith('data:')) return;
+    final candidates = <String>[];
+    if (url.isNotEmpty) candidates.add(url);
+    if (fallback.isNotEmpty && fallback != url) candidates.add(fallback);
+    if (url.startsWith('market://')) {
+      final pkg = Uri.parse(url).queryParameters['id'];
+      if (pkg != null && pkg.isNotEmpty) {
+        candidates.add('https://sj.qq.com/appdetail/$pkg');
+      }
+    }
+    for (final candidate in candidates) {
+      try {
+        if (await launchUrl(
+          Uri.parse(candidate),
+          mode: LaunchMode.externalApplication,
+        )) {
+          return;
+        }
+      } catch (_) {}
+    }
   }
 
   Future<bool> _handleBack() async {
