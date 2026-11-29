@@ -271,6 +271,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _bjMapType = 'track';
   Map<String, MapAsset>? _mapAssets;
 
+  // Vector map (user 2026-11-29, #35): the native raster map (route 2,
+  // 2026-11-24) was wrong on device, so the native map is switched off
+  // and the map tab shows the WebView's own vector map again, like iOS.
+  // Flip this back to true to restore the raster overlay; the raster
+  // code (lib/native_map.dart, _loadMapAssets, _nativeMapTap) is kept.
+  static const bool _kUseNativeMap = false;
+
   // The page resolves its "system" theme from the WebView's
   // prefers-color-scheme, which an Android WebView derives from the
   // host app theme - the Flutter scaffold theme is not night-aware,
@@ -450,7 +457,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       });
     }
     _web.loadFlutterAsset('assets/web/index.html');
-    unawaited(_loadMapAssets());
+    if (_kUseNativeMap) unawaited(_loadMapAssets());
   }
 
   // Native map rasters (assets/maps/, rendered from the same source
@@ -726,13 +733,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 bottom: 0,
                 child: _buildWebView(),
               ),
-              // Native map (route 2, user 2026-11-24): on the map tab
-              // a platform-rendered raster covers the WebView's own
-              // vector map, whose per-frame re-rasterization is the
-              // map lag. Taps and endpoint picks proxy into the page,
-              // so planning behaviour is unchanged. Falls back to the
-              // web map whenever no raster exists for the city.
-              if (_loaded &&
+              // Vector map (user 2026-11-29, #35): the native raster
+              // map (route 2, 2026-11-24) was wrong on device, so the
+              // overlay below is switched off via _kUseNativeMap and
+              // the map tab shows the WebView's own vector map. The
+              // page fetches each city's map.svg on demand from
+              // jsDelivr (IndexedDB-cached), inverts it itself in
+              // dark mode, and the strip shim's smooth-zoom
+              // interception keeps pinch/pan smooth during the
+              // gesture, committing the crisp vector render on
+              // finger-lift. Taps, station cards and start/destination
+              // picks are the page's own, so no proxy is needed.
+              // Falls back to the web map whenever no raster exists
+              // for the city (and now always, since the flag is off).
+              if (_kUseNativeMap &&
+                  _loaded &&
                   _loadError == null &&
                   _tab == 'map' &&
                   _mapAssets != null &&
