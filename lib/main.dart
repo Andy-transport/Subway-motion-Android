@@ -515,18 +515,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         final wantImage = params.acceptTypes.any(
           (t) => t.startsWith('image'),
         );
-        final result = await FilePicker.platform.pickFiles(
-          type: wantImage ? FileType.image : FileType.any,
-          allowMultiple: params.mode == FileSelectorMode.openMultiple,
-        );
-        // The plugin's callback type is Future<List<String>> (not
-        // nullable): an empty list is the cancel signal.
-        if (result == null) return <String>[];
+        // file_picker 13.x (2026-12-02): FilePicker.platform is gone;
+        // static FilePicker.pickFiles / pickFile instead. pickFiles
+        // returns List<PlatformFile> (empty = cancel), pickFile
+        // returns PlatformFile? (null = cancel); allowMultiple was
+        // removed, so single mode uses pickFile.
+        final type = wantImage ? FileType.image : FileType.any;
         final uris = <String>[];
-        for (final file in result.files) {
-          final path = file.path;
+        if (params.mode == FileSelectorMode.openMultiple) {
+          final files = await FilePicker.pickFiles(type: type);
+          for (final file in files) {
+            final path = file.path;
+            if (path != null) uris.add(Uri.file(path).toString());
+          }
+        } else {
+          final file = await FilePicker.pickFile(type: type);
+          final path = file?.path;
           if (path != null) uris.add(Uri.file(path).toString());
         }
+        // The plugin's callback type is Future<List<String>> (not
+        // nullable): an empty list is the cancel signal.
         return uris;
       });
     }
