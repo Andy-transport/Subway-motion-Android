@@ -21,8 +21,12 @@ dependencies:
   # Backs the WebView file selector (profile avatar picking). Without
   # a selector callback, webview_flutter silently swallows <input
   # type=file> taps - the login page's avatar picker did nothing on
-  # device (2026-11-22).
-  file_picker: ^8.1.2
+  # device (2026-11-22). Bumped 8.1.2 -> 13.4.1 on 2026-12-02:
+  # build #38 failed in `flutter pub get` because file_picker <12
+  # needs win32 ^5 while device_info_plus ^13 (see below) needs
+  # win32 ^6. 13.4.1 needs Flutter >=3.38.0 (CI has 3.50.1);
+  # main.dart only uses FilePicker.platform.pickFiles, unchanged.
+  file_picker: ^13.4.1
   permission_handler: ^11.3.1
   # Location (Android #36, 2026-11-29): the native location bridge
   # for the page's nearby-stations flow - the WebView geolocation
