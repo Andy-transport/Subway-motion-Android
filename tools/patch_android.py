@@ -63,6 +63,20 @@ if nvn == 0 and "versionName" not in new:
     )
 gradle.write_text(new, encoding="utf-8")
 
+# Release lint gate off (2026-12-02, build #40): AGP 9.3's lint
+# (lintVitalAnalyzeRelease) crashes on JDK 17 with
+# NoSuchMethodError List.removeLast() (a Java 21 API) while
+# analysing webview_flutter_android's generated Kotlin. The
+# workflow now uses JDK 21, but the release lint gate adds no
+# value for this sideloaded app, so disable it outright rather
+# than let a lint-toolchain bug block the build again.
+new = new.replace(
+    'namespace = "com.andytransport.metro"',
+    'namespace = "com.andytransport.metro"\n\n    lint {\n        checkReleaseBuilds = false\n    }',
+    1,
+)
+gradle.write_text(new, encoding="utf-8")
+
 # Release build type: disable R8 minify/shrink, and sign with the
 # STABLE release key when CI provides one.
 # - R8 ran on the scaffolded project and, combined with the
