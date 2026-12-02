@@ -43,7 +43,14 @@ dependencies:
   # Impeller at runtime; shader failure degrades to blur-only.
   liquid_glass_fx: ^0.0.1
   url_launcher: ^6.3.1
-  device_info_plus: ^11.3.0
+  # Bumped 11.3.0 -> 13.3.0 on 2026-12-02: build #37 failed in
+  # `flutter pub get` because geolocator ^14.1.2 needs win32 ^6.0.0
+  # (via package_info_plus ^10) while device_info_plus <13 needs
+  # win32 ^5.x. 13.3.0 needs win32 ^6.0.1, Dart >=3.10, Flutter
+  # >=3.38.1 (CI has Dart 3.14 / Flutter 3.50.1). main.dart only
+  # uses DeviceInfoPlugin().androidInfo (.model/.brand/.manufacturer),
+  # unchanged across the major bump.
+  device_info_plus: ^13.3.0
 
 dev_dependencies:
   flutter_test:
