@@ -59,6 +59,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:liquid_glass_fx/liquid_glass_fx.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -66,6 +67,9 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import 'native_map.dart';
 import 'tab_icons.dart';
+import 'theme/glass_tokens.dart';
+import 'theme/hyper_theme.dart';
+import 'widgets/glass_surface.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -80,8 +84,8 @@ class SubwayToolsApp extends StatelessWidget {
     return MaterialApp(
       title: 'Subway tools',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(useMaterial3: true, brightness: Brightness.light),
-      darkTheme: ThemeData(useMaterial3: true, brightness: Brightness.dark),
+      theme: HyperTheme.light,
+      darkTheme: HyperTheme.dark,
       home: const HomePage(),
     );
   }
@@ -278,6 +282,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _bjMapType = 'track';
   Map<String, MapAsset>? _mapAssets;
 
+  // Liquid glass master switch (2026-12-02, default OFF): the web
+  // settings page owns the toggle (localStorage 'metro-liquid-glass',
+  // Settings -> Liquid Glass); the shell mirrors it here so the
+  // native tab bar and the load-failure dialog can go glass. Read
+  // on page load + on every tab change via plain JS evaluation —
+  // the JS bridge is untouched (no new channel, no handler change).
+  bool _liquidGlass = false;
+
+  // Shader quality tier for the tab bar's LiquidGlass. First-pass
+  // heuristic: flagship model -> high, everything else -> medium.
+  // The package itself degrades to blur-only if the shader fails
+  // to compile, so a wrong tier is a perf issue, not a crash.
+  LiquidGlassQuality _glassQuality = LiquidGlassQuality.medium;
+
   // Vector map (user 2026-11-29, #35): the native raster map (route 2,
   // 2026-11-24) was wrong on device, so the native map is switched off
   // and the map tab shows the WebView's own vector map again, like iOS.
@@ -305,6 +323,40 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  // Mirror the web Liquid Glass switch into the shell: read the
+  // page's localStorage value (the toggle lives in the web settings
+  // page, which is the single source of truth — no SharedPreferences,
+  // no new bridge channel). Called on page load and on every tab
+  // change; the native tab bar then re-renders glass or plain.
+  // Note: while the settings sheet itself is open, the tab bar lags
+  // one navigation behind the toggle — the web UI frosts instantly,
+  // the bar updates when the user leaves Settings. If that lag ever
+  // matters, the fix is one new `liquidGlass` JavaScriptChannel
+  // (same pattern as requestLocation), not a poll.
+  Future<void> _syncLiquidGlass() async {
+    bool on = false;
+    try {
+      final v = await _web.runJavaScriptReturningResult(
+        "localStorage.getItem('metro-liquid-glass')",
+      );
+      final s = v?.toString() ?? '';
+      on = s == '1' || s == '"1"';
+    } catch (_) {}
+    if (!mounted) return;
+    if (on != _liquidGlass) setState(() => _liquidGlass = on);
+  }
+
+  // First-pass shader quality tier (see _glassQuality): flagship
+  // model name -> high, everything else -> medium.
+  Future<void> _resolveGlassQuality() async {
+    try {
+      final info = await DeviceInfoPlugin().androidInfo;
+      if (info.model.toLowerCase().contains('ultra')) {
+        if (mounted) setState(() => _glassQuality = LiquidGlassQuality.high);
+      }
+    } catch (_) {}
+  }
+
   @override
   void didChangePlatformBrightness() {
     _pushSystemDark();
@@ -320,6 +372,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _resolveGlassQuality();
     _web = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       // The map's pinch zoom is handled inside the page (svg-pan-zoom).
@@ -334,6 +387,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           },
           onPageFinished: (url) {
             _pushSystemDark();
+            unawaited(_syncLiquidGlass());
             if (!_loaded || _loadError != null) {
               setState(() {
                 _loaded = true;
@@ -356,6 +410,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               _tabs.any((t) => t.key == key) &&
               key != _tab) {
             setState(() => _tab = key);
+            unawaited(_syncLiquidGlass());
           }
         },
       )
@@ -815,6 +870,36 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final systemDark =
         MediaQuery.of(context).platformBrightness == Brightness.dark;
     final dark = _dark || (systemDark && !_loaded);
+    // Load-failure card body, shared by the plain and glass versions
+    // of the error dialog below (_loadError is null only when the
+    // dialog is not shown, so the '' fallback never renders).
+    final loadErrorBody = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          '页面加载失败',
+          style: TextStyle(color: Colors.amber, fontSize: 14),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          _loadError ?? '',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 12,
+          ),
+        ),
+        TextButton(
+          onPressed: () {
+            setState(() {
+              _loadError = null;
+              _loaded = false;
+            });
+            _web.loadFlutterAsset('assets/web/index.html');
+          },
+          child: const Text('重试'),
+        ),
+      ],
+    );
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, result) async {
@@ -921,35 +1006,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               Center(
                 child: Container(
                   margin: const EdgeInsets.symmetric(horizontal: 32),
-                  padding: const EdgeInsets.all(16),
-                  color: const Color(0xCC000000),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text(
-                        '页面加载失败',
-                        style: TextStyle(color: Colors.amber, fontSize: 14),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _loadError!,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
+                  child: _liquidGlass
+                      ? GlassSurface(
+                          borderRadius: GlassTokens.panelRadius,
+                          blurSigma: GlassTokens.panelBlur,
+                          tint: Colors.black,
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: loadErrorBody,
+                          ),
+                        )
+                      : Container(
+                          padding: const EdgeInsets.all(16),
+                          color: const Color(0xCC000000),
+                          child: loadErrorBody,
                         ),
-                      ),
-                      TextButton(
-                        onPressed: () {
-                          setState(() {
-                            _loadError = null;
-                            _loaded = false;
-                          });
-                          _web.loadFlutterAsset('assets/web/index.html');
-                        },
-                        child: const Text('重试'),
-                      ),
-                    ],
-                  ),
                 ),
               ),
               Positioned(
@@ -967,6 +1038,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     langIndex: _langIndex,
                     dark: dark,
                     accent: _accent,
+                    liquidGlass: _liquidGlass,
+                    quality: _glassQuality,
                     onTap: _setTab,
                   ),
                 ),
@@ -985,9 +1058,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 /// this reproduces its look with Flutter's compositor: a capsule
 /// floating over the content, real-time backdrop blur + saturation, a
 /// translucent tint, a bright top edge highlight and a soft drop
-/// shadow. What it cannot do is Apple's edge refraction (lensing) -
-/// the blur approximation is what every Android glassmorphism
-/// implementation uses.
+/// shadow.
+///
+/// Two render paths, one switch: when the Liquid Glass switch in
+/// Settings is OFF (default), the bar is the near-opaque 0.88 fill
+/// from the 2026-11-22 load-reduction round (no filter, no shader).
+/// When it is ON, the bar is wrapped in `liquid_glass_fx`'s
+/// LiquidGlass, which adds real edge refraction — the custom
+/// specular edge and the opaque fill are dropped, since the shader
+/// draws the rim itself.
 class _GlassTabBar extends StatelessWidget {
   const _GlassTabBar({
     required this.tabs,
@@ -995,6 +1074,8 @@ class _GlassTabBar extends StatelessWidget {
     required this.langIndex,
     required this.dark,
     required this.accent,
+    required this.liquidGlass,
+    required this.quality,
     required this.onTap,
   });
 
@@ -1003,12 +1084,57 @@ class _GlassTabBar extends StatelessWidget {
   final int langIndex;
   final bool dark;
   final Color accent;
+  final bool liquidGlass;
+  final LiquidGlassQuality quality;
   final void Function(String key) onTap;
 
   @override
   Widget build(BuildContext context) {
     final tint = dark ? const Color(0xFF1C1C1E) : Colors.white;
     final labelColor = dark ? Colors.white70 : Colors.black54;
+    final tabRow = Row(
+      children: [
+        for (final tab in tabs)
+          Expanded(
+            child: _GlassTabItem(
+              spec: tab,
+              label: tab.labels[langIndex],
+              selected: tab.key == current,
+              accent: accent,
+              labelColor: labelColor,
+              onTap: () => onTap(tab.key),
+            ),
+          ),
+      ],
+    );
+    if (liquidGlass) {
+      // Liquid glass ON: one shader surface in the whole shell
+      // (62px strip). The shader provides refraction + rim, so the
+      // custom specular edge and the 0.88 fill are not rendered.
+      return SafeArea(
+        minimum: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(32),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? 0.45 : 0.22),
+                blurRadius: 24,
+                offset: const Offset(0, 10),
+              ),
+            ],
+          ),
+          child: GlassSurface(
+            borderRadius: 32,
+            blurSigma: GlassTokens.barBlur,
+            tint: tint,
+            liquid: true,
+            quality: quality,
+            child: SizedBox(height: 62, child: tabRow),
+          ),
+        ),
+      );
+    }
     return SafeArea(
       minimum: const EdgeInsets.fromLTRB(16, 0, 16, 12),
       child: Container(
@@ -1061,21 +1187,7 @@ class _GlassTabBar extends StatelessWidget {
                       ),
                     ),
                   ),
-                  Row(
-                    children: [
-                      for (final tab in tabs)
-                        Expanded(
-                          child: _GlassTabItem(
-                            spec: tab,
-                            label: tab.labels[langIndex],
-                            selected: tab.key == current,
-                            accent: accent,
-                            labelColor: labelColor,
-                            onTap: () => onTap(tab.key),
-                          ),
-                        ),
-                    ],
-                  ),
+                  tabRow,
                 ],
               ),
             ),
