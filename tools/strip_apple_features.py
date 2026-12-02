@@ -261,14 +261,27 @@ html = html.replace(old_toggle, "this.setTab('more'); this.showCitySub = true;")
 assert "this.toggleCity();" not in html, "city toggle fallback still present"
 
 # 10. Map downloads (26E126+ download-on-use) -> Android behaviour.
-# The Flutter shell bundles every city's map as a native raster, so
-# the page must never gate a city switch on its own SVG download:
-# (a) every city starts as 'ready' in mapState (the city list shows
-# no download buttons and row taps switch at once; ensureMap still
-# fetches + caches the page-level SVG in the background when
-# online), and (b) downloadCityMap no longer awaits the fetch
-# before switching (an offline first switch would otherwise dead-
-# end even though the native map is already on the device).
+# (b) downloadCityMap no longer awaits the fetch before switching
+# (an offline first switch would otherwise dead-end even though
+# the native map is already on the device).
+# NOTE — step (a) is deliberately GONE (2026-12-02, white map pane,
+# build #41): the old (a) rewrote the template's mapState init from
+# all-'' to all-'ready' on the assumption that the Flutter shell
+# bundles every city's map as a native raster. That premise died
+# with #35 (_kUseNativeMap=false — the WebView vector SVG is now
+# the ONLY map), and the rewrite is fatal under the 2026-12-01
+# no-auto-download rule + the #36 cache-only fillMapPane():
+# mapPromptShow() requires mapState[city] === '', and the launch
+# IndexedDB scan only ever sets 'ready' — so with the rewrite no
+# city could ever show the not-downloaded prompt, the error/loading
+# states could never appear either, and a city whose line map was
+# never downloaded rendered a dead white pane (Shenzhen, 2026-12-02:
+# mapState 'ready', curr.svgDom '', zero .map-state divs). The
+# template's all-'' init MUST stay honest: the scan marks cached
+# cities 'ready' and the prompt is the only path that tells the
+# user to go download the map. Guard the shape so a future
+# upstream change fails loudly instead of silently re-killing
+# the prompt.
 _ms = html.find("mapState: {")
 assert _ms != -1, "mapState init not found"
 _ms_end = html.find("}", _ms)
@@ -277,7 +290,6 @@ _ms_block = html[_ms:_ms_end]
 assert "'bj'" not in _ms_block and "bj:" in _ms_block, "mapState init shape changed"
 _n_keys = _ms_block.count(": ''")
 assert _n_keys >= 15, f"mapState init has only {_n_keys} empty states"
-html = html[:_ms] + _ms_block.replace(": ''", ": 'ready'") + html[_ms_end:]
 
 _dc = html.find("downloadCityMap(key) {")
 assert _dc != -1, "downloadCityMap not found"
@@ -309,7 +321,7 @@ _dc_new = (
 )
 html = html[:_dc] + _dc_new + html[_j + 1:]
 assert "Android (strip): the native shell bundles every" in html, "downloadCityMap patch missing"
-print("map downloads: all cities start 'ready', downloadCityMap non-blocking")
+print("map downloads: mapState init left honest ('' until the launch scan marks cached cities 'ready'), downloadCityMap non-blocking")
 
 # 9. Redemption code tables -> Android's own (see header, item 9).
 import json as _redeem_json
