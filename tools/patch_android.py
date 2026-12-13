@@ -4,8 +4,8 @@
 - applicationId / namespace -> com.andytransport.metro (matches the iOS
   bundle id; Android and iOS namespaces are independent)
 - app label -> "Subway tools"
-- versionName -> "1.0.5beta" (the user's Android version string, set
-  2026-11-22; pubspec keeps the semver core 1.0.0+1, the template's
+- versionName -> "1.0.0" (Android follows the iOS 1.0.0 release
+  number since 2026-12-13; pubspec keeps 1.0.0+1, the template's
   flutter.versionName assignment is replaced below)
 - AGP is deliberately NOT pinned here: it comes from the
   `flutter create` template of the Flutter version pinned in the
@@ -49,16 +49,16 @@ assert n2 == 1, "applicationId pattern not found in app gradle file"
 # fired because the template already contains the word versionName.
 # Fall back to inserting when no versionName line exists at all.
 new, nvn = re.subn(
-    r"versionName\s*=\s*flutter\.versionName", 'versionName = "1.0.5beta"', new
+    r"versionName\s*=\s*flutter\.versionName", 'versionName = "1.0.0"', new
 )
 if nvn == 0:
     new, nvn = re.subn(
-        r"versionName\s+flutter\.versionName", 'versionName "1.0.5beta"', new
+        r"versionName\s+flutter\.versionName", 'versionName "1.0.0"', new
     )
 if nvn == 0 and "versionName" not in new:
     new = new.replace(
         'applicationId = "com.andytransport.metro"',
-        'applicationId = "com.andytransport.metro"\n        versionName = "1.0.5beta"',
+        'applicationId = "com.andytransport.metro"\n        versionName = "1.0.0"',
         1,
     )
 gradle.write_text(new, encoding="utf-8")

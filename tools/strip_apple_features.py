@@ -28,16 +28,16 @@ source repo is never modified):
      id 1213366120 (both apps are called 码上行). The handler opens
      the same transit app in the phone's own app store (Xiaomi /
      OPPO / vivo / default store).
-  5. Structure feature: KEPT since 2026-11-23 (the user reversed the
-     2026-11-22 exclusion after tapping the Settings '车站结构' row
-     into the dead panel the old strip left behind: '安卓那个结构图
-     打不开'). prepare_web.sh now generates the structure index so
-     the panel, its station list and the on-demand CDN image URLs
-     work exactly like iOS. This script only asserts the panel and a
-     non-empty CDN-backed index survived, and still removes the web
-     tab-bar's structure entry when one exists (pre-26E115 pages):
-     the Flutter shell owns the tab bar and has no structure tab -
-     the feature opens from the Settings row, as on iOS.
+  5. Structure diagrams -> construction map (2026-12-13 alignment
+     batch 3, user: 结构图跟随 iOS 移除、换建设图): iOS removed the
+     station structure feature in 26A40 and replaced it with the
+     construction map （建设图， Beijing bjMapType 'plan' + 建设图检索
+     switch) and construction transfer/search. The merged template
+     therefore carries no structure panel/index; this script asserts
+     the structure tokens are gone and the construction-map entry
+     (more.plansearch switch / mapPlanState) survived, so a template
+     that resurrects structure diagrams - or loses the construction
+     map - fails loudly instead of shipping either silently.
   6. Bake the native-bridge shim into the page, right after <head> so
      it runs before every page script. The shell is the official
      webview_flutter (flutter_inappwebview never attached on the
@@ -110,7 +110,7 @@ import pathlib
 import re
 import sys
 
-ANDROID_VERSION = "1.0.5beta"
+ANDROID_VERSION = "1.0.0"
 
 path = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "assets/web/index.html")
 html = path.read_text(encoding="utf-8")
@@ -233,6 +233,15 @@ html, _n_siri_lines = re.subn(
 html, _n_siri_data = re.subn(r"siriShortcuts: \[[^\]]*\], ", "", html)
 # .siri-* CSS rules (icon light/dark swap + row subtitle), one per line.
 html, _n_siri_css = re.subn(r"(?m)^[^\n]*\.siri-[^\n]*\{[^\n]*\}\n", "", html)
+# 26A71 template: the four new languages carry siri keys in the
+# I18N_EXTRA JSON blob ("more.siri", "more.about.siriDiag*"), and the
+# data object gained a siriFeatures array for the Siri sub-page.
+# Both are dead once the row/sub-page are gone; remove and assert.
+html, _n_siri_extra = re.subn(
+    r'"(?:siri\.[^"]*|more\.siri|more\.about\.siriDiag[^"]*)":"(?:[^"\\]|\\.)*",',
+    "", html,
+)
+html, _n_siri_feat = re.subn(r"siriFeatures: \[[^\]]*\], ", "", html)
 for _tok in (
     "requestNotif",
     "notifAuth",
@@ -244,6 +253,9 @@ for _tok in (
     "'more.siri'",
     "siri-ic-",
     "siri-row-sub",
+    '"more.siri"',
+    "siriDiag",
+    "siriFeatures",
 ):
     assert _tok not in html, f"Siri/notification residue still present: {_tok}"
 print(
@@ -286,15 +298,19 @@ assert not re.search(r'<div class="more-row"[^>]*[Mm]ain[Ss]ign', html), \
     "wall-designer settings row still present"
 print("wall designer: 设计工具/ViTool row + iframe branch removed, entry tokens asserted absent")
 
-# 3. Displayed version -> Android version. Since 26C100 the version is an
-# inline tap-to-expand ternary in two spots (settings appver + About):
-#   verFull ? 'v1.1.0 (26C101)' : '1.1.0'
-# Android's version is a single string, so collapse the ternary to it.
-# (The releaseNotes changelog keeps the shared product history as-is.)
+# 3. Displayed version -> Android version. The 26A71 template dropped
+# the verFull tap-to-expand ternary: the version is now a plain
+# literal in three spots (What's New heading more.rel.title, settings
+# appver row and About, both more.version) plus the What's New row
+# value and the latest releaseNotes entry. Android follows the iOS
+# 1.0.0 release number (2026-12-13, user), so this is currently an
+# identity rewrite - kept as a rewrite + exact-count assertions so a
+# future iOS version bump cannot silently leak into the Android page.
 html, n_v = re.subn(
-    r"verFull \? 'v[^']+' : '[^']+'", "'" + ANDROID_VERSION + "'", html
+    r"(t\('more\.(?:version|rel\.title)', \{v: ')[^']+('\}\))",
+    r"\g<1>" + ANDROID_VERSION + r"\g<2>", html,
 )
-assert n_v == 2, f"expected 2 version ternaries, found {n_v}"
+assert n_v == 3, f"expected 3 version literals, found {n_v}"
 # The What's New detail view renders releaseNotes[relSel].v as its heading
 # (the old static badge span no longer exists), so retitle only the FIRST
 # (latest) changelog entry to the Android version; its lines describe the
@@ -356,31 +372,24 @@ html = html.replace(_old_12306, "'market://details?id=com.MobileTicket'")
 assert "apps.apple.com" not in html, "Apple Store URLs still present"
 print("airlines + 12306: 13 airline URLs + 12306 fallback -> market:// intents")
 
-# 5. Structure feature: kept (see header, item 5). Only the web
-# tab-bar entry is removed when present (pre-26E115 pages carried
-# one; the Flutter shell's five tabs have no structure tab, and the
-# feature opens from the Settings row like on iOS).
-if html.count("setTab('structure')") == 1:
-    html = remove_balanced(
-        html, '<div class="tab" :class="{ active: tab===\'structure\' }"'
-    )
-assert "setTab('structure')" not in html, "structure web tab still present"
-assert 'id="structurePanel"' in html, "structure panel missing"
-assert "window.STRUCTURE_INDEX = {" in html, "structure index assignment missing"
-_i = html.find("window.STRUCTURE_INDEX = ")
-_j = html.find("window.STRUCTURE_IMGS", _i)
-assert "cdn.jsdelivr.net" in html[_i:_j], "structure index carries no CDN image URLs (index not generated?)"
-# Repo renamed Subway-motion -> Subway-Tools (2026-11-23): jsDelivr
-# does not reliably follow renames, so repoint structure URLs at the
-# new name (same pinned commit; tolerant — 0 once the source tree
-# itself carries the new name).
-_old_cdn = "cdn.jsdelivr.net/gh/Andy-transport/Subway-motion@"
-_n_old = html.count(_old_cdn)
-if _n_old:
-    html = html.replace(
-        _old_cdn, "cdn.jsdelivr.net/gh/Andy-transport/Subway-Tools@"
-    )
-print(f"structure CDN repo rename: {_n_old} URLs repointed to Subway-Tools")
+# 5. Structure diagrams removed, construction map kept (see header,
+# item 5). The old structure panel/index/CDN assertions are replaced
+# by absence assertions for structure tokens plus presence assertions
+# for the construction-map entry points.
+for _tok in (
+    "setTab('structure')",
+    'id="structurePanel"',
+    "window.STRUCTURE_INDEX",
+    "window.STRUCTURE_IMGS",
+    "__STRUCTURE_INDEX__",
+    "__SETICON_STRUCTURE__",
+):
+    assert _tok not in html, f"structure-diagram residue still present: {_tok}"
+assert "more.plansearch" in html, "construction-map search switch missing"
+assert "mapPlanState" in html, "construction map state missing"
+assert "pickBjMapType('plan')" in html or 'pickBjMapType("plan")' in html or "bjMapType === 'plan'" in html, \
+    "construction map mode missing"
+print("structure diagrams: absent (asserted); construction map entry present")
 
 # 7. City capsule fallback -> full web city list (see header, item 7).
 old_toggle = "this.toggleCity();"
@@ -740,7 +749,7 @@ path.write_text(html, encoding="utf-8")
 print(
     "strip_apple_features: Siri row + sub-page removed, store jump patched, version set to",
     ANDROID_VERSION,
-    f"({n_v} ternaries + changelog head + row), structure kept (CDN on-demand), "
+    f"({n_v} version literals + changelog head + row), structure removed / construction map kept, "
     f"redeem tables: creator emptied, tester {'swapped to Android set' if tester_swapped else 'NOT swapped (pre-123 page)'} in",
     path,
 )

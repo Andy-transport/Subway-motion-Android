@@ -16,17 +16,11 @@ if [ ! -d "$SRC/web" ]; then
   git clone --depth 1 --branch "$BRANCH" https://github.com/Andy-transport/Subway-Tools.git "$SRC"
 fi
 
-# Structure diagrams ARE part of the Android build (the user
-# reversed the 2026-11-22 exclusion on 2026-11-23, after the
-# Settings '车站结构' row led into a stripped, dead panel). The
-# branch COMMITS web/structure/index.json (maintained by the iOS
-# side); build_offline.py inlines it as-is and the images download
-# on demand from the pinned jsDelivr CDN, exactly like iOS. The old
-# mid-push fragility (run #16) belonged to the pre-26E113 era when
-# images were inlined as base64; the CDN-pinned index is safe to
-# take as committed. (An earlier version of this script deleted the
-# index here - that also silently wiped it from any local checkout
-# passed in via SUBWAY_MOTION_DIR.)
+# Structure diagrams were removed upstream (iOS 26A40) and replaced
+# by the construction map （建设图）; Android followed on 2026-12-13
+# (alignment batch 3). build_offline.py no longer inlines a structure
+# index, and strip_apple_features.py asserts the structure tokens are
+# gone and the construction-map entry survived.
 
 (cd "$SRC/web" && python3 build_offline.py)
 

@@ -229,6 +229,17 @@ const Map<String, String> _transitPackages = {
   '1437869733': 'com.chinasofti.shanghaihuateng.metroapp', // 长沙地铁 (2026-11-29)
   '1567723215': 'com.bwton.msx.kmdt', // 昆明地铁APP (2026-11-29)
   '1434799948': 'com.bwton.msx.ncb', // 鹭鹭行（南昌）(2026-11-29)
+  // Alignment batch 3 new cities, verified 2026-12-13 (never invent
+  // a package): HK from Google Play (MTR Corporation), Xiamen and
+  // Wuhu from Android download listings naming the package outright
+  // (Wuhu's developer matches the iOS publisher Bwton). Still
+  // unverified, left out rather than guessed: dg/ty/nt/lz/hhht/tz
+  // and fs/gy/nn/nb/sx/wlmq/wz/xz - their store jump falls back to
+  // the shell default until a real store listing is confirmed.
+  // Chuzhou shares Nanjing's id 1600886078, so it already resolves.
+  '369295276': 'com.mtr.mtrmobile', // MTR Mobile（香港）(2026-12-13, Google Play)
+  '1320551178': 'com.luqiao.xmmetro', // 厦门地铁 (2026-12-13)
+  '1569014620': 'com.bwton.msx.whgj', // 芜湖轨道 (2026-12-13)
 };
 
 // City-keyed transit packages, checked before _transitPackages.
