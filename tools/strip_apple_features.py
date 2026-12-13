@@ -8,7 +8,16 @@ source repo is never modified):
      entry) and the Siri Shortcuts sub-page it opens. Both are dead ends
      on Android: tapping a shortcut posts to an iOS-only message handler
      that does not exist here. Removal uses a balanced-tag scan so nested
-     <div>s inside the sub-page are handled.
+     <div>s inside the sub-page are handled. Also removed (2026-12-13,
+     user: 快捷指令去掉，安卓不对齐): the "末班车通知" settings row
+     (@click="requestNotif" -> webkit notifAuth handler, which Android
+     does not implement, so the row was a dead entry), the dead
+     requestNotif()/addShortcut() methods, the siri.* / more.siri
+     language keys, the showSiriSub flag and every dead reference to
+     it, the siriShortcuts data array, and the .siri-* CSS rules.
+     No Android shortcut equivalent is added. Assertions below fail
+     loudly if any of these tokens survive, so a future template that
+     re-adds Siri in a new shape cannot silently ship it.
   2. Replace the displayed app version with the Android version
      (ANDROID_VERSION below). The web core hardcodes the iOS version in
      its About / What's New spots; Android shows its own.
@@ -157,6 +166,125 @@ if anchor != -1:
 assert "showSiriSub = true" not in html, "Siri row still present"
 assert "openSubPage('showSiriSub')" not in html, "Siri row still present (openSubPage form)"
 assert 'v-show="showSiriSub"' not in html, "Siri sub-page still present"
+
+# 1b. Siri / last-train-notification residue (2026-12-13, see header
+# item 1). The settings "末班车通知" row survived the Siri row/sub-page
+# removal above because it sits in the main settings list, not in the
+# sub-page; its requestNotif() posts to the iOS-only notifAuth
+# handler, so on Android it was a dead entry. Remove every such row
+# (balanced scan), then the dead methods, language keys, flag
+# references and CSS. Each removal tolerates absence (a template
+# that already dropped Siri upstream), but the assertions at the end
+# require total absence, so a new shape fails loudly.
+while '<div class="more-row" @click="requestNotif">' in html:
+    html = remove_balanced(html, '<div class="more-row" @click="requestNotif">')
+
+
+def remove_js_method(text: str, signature: str) -> str:
+    """Remove a Vue method `signature { ... },` by brace balancing,
+    including its leading indentation and trailing comma/newline."""
+    i = text.find(signature)
+    if i == -1:
+        return text
+    brace = text.find("{", i)
+    assert brace != -1, f"method body not found: {signature}"
+    depth = 0
+    j = brace
+    while j < len(text):
+        ch = text[j]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    assert depth == 0, f"method braces unbalanced: {signature}"
+    end = j + 1
+    if end < len(text) and text[end] == ",":
+        end += 1
+    if end < len(text) and text[end] == "\n":
+        end += 1
+    start = text.rfind("\n", 0, i) + 1
+    assert text[start:i].strip() == "", f"method not at line start: {signature}"
+    return text[:start] + text[end:]
+
+
+html = remove_js_method(html, "requestNotif() {")
+html = remove_js_method(html, "addShortcut(id) {")
+# Language keys: one per line, `'siri.xxx': [...],` plus 'more.siri'.
+html, _n_siri_keys = re.subn(
+    r"(?m)^[ \t]*'(?:siri\.[^']*|more\.siri)': \[[^\n]*\],\n", "", html
+)
+# Dead showSiriSub references, each in a known shape:
+# more-main v-show conjunction, data flag, back-handler branch,
+# native-strip title else-if branch, sub-page name arrays (x2),
+# settingsSub disjunction, and the siriShortcuts data array.
+for _dead in (
+    "!showSiriSub && ",
+    "showSiriSub: false, ",
+    "'showSiriSub', ",
+    "|| this.showSiriSub ",
+):
+    html = html.replace(_dead, "")
+html, _n_siri_lines = re.subn(
+    r"(?m)^[^\n]*\bthis\.showSiriSub\b[^\n]*\n", "", html
+)
+html, _n_siri_data = re.subn(r"siriShortcuts: \[[^\]]*\], ", "", html)
+# .siri-* CSS rules (icon light/dark swap + row subtitle), one per line.
+html, _n_siri_css = re.subn(r"(?m)^[^\n]*\.siri-[^\n]*\{[^\n]*\}\n", "", html)
+for _tok in (
+    "requestNotif",
+    "notifAuth",
+    "addShortcut",
+    "showSiriSub",
+    "siriShortcuts",
+    "'siri.",
+    '"siri.',
+    "'more.siri'",
+    "siri-ic-",
+    "siri-row-sub",
+):
+    assert _tok not in html, f"Siri/notification residue still present: {_tok}"
+print(
+    "siri residue: 末班车通知 row + requestNotif/addShortcut methods removed, "
+    f"{_n_siri_keys} siri.*/more.siri language keys, {_n_siri_lines} showSiriSub "
+    f"branch lines, {_n_siri_data} siriShortcuts array, {_n_siri_css} .siri-* CSS rules"
+)
+
+# 1c. Wall designer (MainSign / ViTool) residue (2026-12-13, user:
+# 墙面设计器去掉、不对齐). The current template's toolbox carries a
+# 设计工具 row opening the ViTool designer suite (which includes the
+# wall designer) in an iframe from centralgo.site; iOS native-26h
+# moved the designer to a native entry + web/mainsign assets, which
+# Android does not sync. Remove the row and the iframe's ViTool
+# branch (RMP stays), plus any future more-row that references
+# MainSign directly, and assert the entry tokens are gone. The
+# assertions deliberately do NOT ban the bare word MainSign/墙面:
+# historical changelog lines and the cgoui component-library legal
+# text (mainsign/cgoui/ path) legitimately mention it.
+while '<div class="more-row" @click="pickTestTool(\'vitool\')">' in html:
+    html = remove_balanced(html, '<div class="more-row" @click="pickTestTool(\'vitool\')">')
+while True:
+    _m = re.search(r'<div class="more-row"[^>]*[Mm]ain[Ss]ign[^>]*>', html)
+    if not _m:
+        break
+    html = remove_balanced(html, html[_m.start():_m.end()])
+_q = chr(39)
+_old_frame = ':src="testTool === ' + _q + 'rmp' + _q + ' ? ' + _q + 'https://railmapgen.org/?app=rmp' + _q + ' : ' + _q + 'https://centralgo.site/vitool/vitool.html' + _q + '"'
+
+if _old_frame in html:
+    html = html.replace(_old_frame, 'src="https://railmapgen.org/?app=rmp"')
+for _tok in (
+    "pickTestTool('vitool')",
+    "centralgo.site/vitool",
+    "mainsign/vitool",
+    "__SETICON_CGOSTUDIO__",
+):
+    assert _tok not in html, f"wall-designer residue still present: {_tok}"
+assert not re.search(r'<div class="more-row"[^>]*[Mm]ain[Ss]ign', html), \
+    "wall-designer settings row still present"
+print("wall designer: 设计工具/ViTool row + iframe branch removed, entry tokens asserted absent")
 
 # 3. Displayed version -> Android version. Since 26C100 the version is an
 # inline tap-to-expand ternary in two spots (settings appver + About):
