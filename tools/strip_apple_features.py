@@ -394,7 +394,7 @@ print("structure diagrams: absent (asserted); construction map entry present")
 # 7. City capsule fallback -> full web city list (see header, item 7).
 old_toggle = "this.toggleCity();"
 assert html.count(old_toggle) == 1, "city capsule toggle fallback not found exactly once"
-html = html.replace(old_toggle, "this.setTab('more'); this.showCitySub = true;")
+html = html.replace(old_toggle, "this.setTab('more'); this.openSubPage('showCitySub');")
 assert "this.toggleCity();" not in html, "city toggle fallback still present"
 
 # 10. Map downloads (26E126+ download-on-use) -> Android behaviour.
@@ -603,7 +603,7 @@ SHIM = """<script>
   function post(t) {
     var ch = window.mapState;
     if (ch && typeof ch.postMessage === 'function') {
-      try { ch.postMessage(JSON.stringify({ bjType: t === 'line' ? 'line' : 'track' })); } catch (e) {}
+      try { ch.postMessage(JSON.stringify({ bjType: t === 'line' || t === 'plan' ? t : 'track' })); } catch (e) {}
     }
   }
   var tries = 0;
@@ -769,6 +769,24 @@ insert_at = head_pos + len("<head>")
 html = html[:insert_at] + "\n" + SHIM + html[insert_at:]
 assert html.count("_metroAndroidShim") == 1, "shim not inserted exactly once"
 assert html.count("window._metroSetSystemDark = function") == 1, "theme shim not inserted exactly once"
+
+# 12. Native map opt-in guards (2026-12-18): the stage-0 pilot
+# defaulted ON and lagged the whole app on device (full-size
+# raster decode + web SVG rendering stacked under the overlay +
+# overlay covering the transfer page at launch). The switch must
+# stay default OFF (only an explicit '1' enables), and the page
+# must keep skipping fillMapPane/autoDownload while the overlay
+# is active, or the double render returns silently.
+assert "localStorage.getItem('metro-native-map') === '1'" in html, \
+    "native map switch is not default-off"
+assert "localStorage.getItem('metro-native-map') !== '0'" not in html, \
+    "native map switch regressed to default-on"
+for _tok in ("nativeMapActive()", "nativeMapShellChanged()",
+             "window._metroNativeMapKeys", "_nativeMapSvgSource()"):
+    assert _tok in html, f"native-map guard missing: {_tok}"
+assert html.count("if (this.nativeMapActive())") >= 4, \
+    "native-map fill/download guards missing"
+print("native map: default off + double-render guards present")
 
 path.write_text(html, encoding="utf-8")
 print(

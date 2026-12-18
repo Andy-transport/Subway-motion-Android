@@ -156,6 +156,7 @@ class _NativeMapViewState extends State<NativeMapView> {
   Timer? _settleTimer;
   Set<String> _activeTiles = const <String>{};
   final Map<String, ImageProvider> _tileProviders = <String, ImageProvider>{};
+  ImageProvider? _baseProvider;
 
   @override
   void initState() {
@@ -168,6 +169,17 @@ class _NativeMapViewState extends State<NativeMapView> {
     _settleTimer?.cancel();
     _tc.removeListener(_onTransformChanged);
     _tc.dispose();
+    // Release this city's decoded bitmaps: a full-size base map
+    // is ~60 MB decoded, and leaving it in the 100 MB ImageCache
+    // starved every other page (2026-12-18 device report: whole
+    // app laggy, search included). The next visit re-decodes at
+    // the capped size below.
+    final base = _baseProvider;
+    if (base != null) unawaited(base.evict());
+    for (final provider in _tileProviders.values) {
+      unawaited(provider.evict());
+    }
+    _tileProviders.clear();
     super.dispose();
   }
 
@@ -180,10 +192,23 @@ class _NativeMapViewState extends State<NativeMapView> {
     _settleTimer = Timer(const Duration(milliseconds: 280), _refreshTiles);
   }
 
+  // Decode caps (2026-12-18): the packaged rasters are 4096 px
+  // (base) / 1024 px (tiles); decoded at full size one base map
+  // alone is ~60 MB and thrashes the default 100 MB ImageCache,
+  // re-decoding mid-gesture and pressuring the whole app. The
+  // base only needs to cover the fit view plus moderate zoom
+  // (the t2 tiles carry deep-zoom sharpness), so cap its decode
+  // width at 2048 and tiles at 512 — same layout size, a quarter
+  // of the bitmap memory.
+  ImageProvider get _baseImage => _baseProvider ??= ResizeImage(
+        AssetImage('assets/maps/${widget.asset.file}'),
+        width: 2048,
+      );
+
   ImageProvider _tileProvider(String name) {
     return _tileProviders.putIfAbsent(
       name,
-      () => AssetImage('assets/maps/t2/$name'),
+      () => ResizeImage(AssetImage('assets/maps/t2/$name'), width: 512),
     );
   }
 
@@ -314,8 +339,8 @@ class _NativeMapViewState extends State<NativeMapView> {
     Widget mapStack = Stack(
       children: [
         Positioned.fill(
-          child: Image.asset(
-            'assets/maps/${a.file}',
+          child: Image(
+            image: _baseImage,
             fit: BoxFit.fill,
             gaplessPlayback: true,
           ),

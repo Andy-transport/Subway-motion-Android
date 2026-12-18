@@ -280,7 +280,12 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   late final WebViewController _web;
-  String _tab = 'map'; // the web page opens on the map, same as iOS
+  // The web page lands on the transfer tab at mount (and after
+  // every city switch). Starting the shell on 'map' let the
+  // native-map overlay cover the transfer page whenever
+  // onPageFinished beat the Vue mount (2026-12-18 device
+  // report: page loading broken / taps dead).
+  String _tab = 'transfer';
   bool _dark = false;
   String _lang = _systemLangCode();
   Color _accent = _cityAccents['bj']!;
@@ -315,16 +320,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // main jank source, so the 29 cities with packaged rasters render
   // natively (lib/native_map.dart); cities without a raster fall
   // back to the WebView vector map automatically. The Settings
-  // switch 'metro-native-map' (default on) is the escape hatch back
-  // to all-vector; see _syncNativeMap.
+  // switch 'metro-native-map' (default OFF since the stage-0
+  // pilot lagged on device; explicit opt-in only) is the escape
+  // hatch back to all-vector; see _syncSwitches.
   static const bool _kUseNativeMap = true;
 
   // Mirror of the web Settings native-map switch (localStorage
-  // 'metro-native-map', default ON — only an explicit '0' disables).
-  // Same pattern as _liquidGlass: the web settings page is the
-  // single source of truth, read on page load + tab change, so
-  // toggling takes effect when the user leaves Settings.
-  bool _nativeMapOn = true;
+  // 'metro-native-map', default OFF — only an explicit '1'
+  // enables, so installs that never toggled the default-on pilot
+  // come up vector). Same pattern as _liquidGlass: the web
+  // settings page is the single source of truth, read on page
+  // load + tab change, so toggling takes effect when the user
+  // leaves Settings. While off, the native layer is zero-cost:
+  // no NativeMapView is built, no raster is decoded, the asset
+  // manifest is not even loaded, and nothing intercepts touches.
+  bool _nativeMapOn = false;
 
   // The page resolves its "system" theme from the WebView's
   // prefers-color-scheme, which an Android WebView derives from the
@@ -346,43 +356,69 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  // Mirror the web Liquid Glass switch into the shell: read the
-  // page's localStorage value (the toggle lives in the web settings
-  // page, which is the single source of truth — no SharedPreferences,
-  // no new bridge channel). Called on page load and on every tab
-  // change; the native tab bar then re-renders glass or plain.
-  // Note: while the settings sheet itself is open, the tab bar lags
-  // one navigation behind the toggle — the web UI frosts instantly,
-  // the bar updates when the user leaves Settings. If that lag ever
-  // matters, the fix is one new `liquidGlass` JavaScriptChannel
-  // (same pattern as requestLocation), not a poll.
-  Future<void> _syncLiquidGlass() async {
-    bool on = false;
+  // Mirror the web Liquid Glass + native-map switches into the
+  // shell in ONE JS evaluation (the toggles live in the web
+  // settings page, the single source of truth — no
+  // SharedPreferences, no new bridge channel). Called on page
+  // load and on every tab change; the native tab bar / map
+  // overlay then re-render. Both reads are unawaited and never
+  // block the UI. Note: while the settings sheet itself is open,
+  // the shell lags one navigation behind a toggle — the web UI
+  // reacts instantly, the shell updates when the user leaves
+  // Settings.
+  Future<void> _syncSwitches() async {
+    bool glass = false;
+    bool native = false;
     try {
       final v = await _web.runJavaScriptReturningResult(
-        "localStorage.getItem('metro-liquid-glass')",
+        "JSON.stringify([localStorage.getItem('metro-liquid-glass') === '1',"
+        " localStorage.getItem('metro-native-map') === '1'])",
       );
-      final s = v?.toString() ?? '';
-      on = s == '1' || s == '"1"';
+      var decoded = _decodeMessage(v.toString());
+      // Android returns the JS string JSON-encoded, so the array
+      // can arrive double-encoded; decode once more if so.
+      if (decoded is String) decoded = _decodeMessage(decoded);
+      if (decoded is List && decoded.length == 2) {
+        glass = decoded[0] == true;
+        native = decoded[1] == true;
+      }
     } catch (_) {}
     if (!mounted) return;
-    if (on != _liquidGlass) setState(() => _liquidGlass = on);
+    if (glass != _liquidGlass || native != _nativeMapOn) {
+      setState(() {
+        _liquidGlass = glass;
+        _nativeMapOn = native;
+      });
+    }
+    if (native && _mapAssets == null) {
+      // First opt-in: load the raster manifest now (never at
+      // startup while the switch is off). _loadMapAssets pushes
+      // the authoritative key set when it lands; until then the
+      // page's baked coverage list keeps the web SVG skipped.
+      unawaited(_loadMapAssets());
+    } else {
+      _pushNativeMapKeys();
+    }
   }
 
-  // Mirror the web native-map switch into the shell (see
-  // _nativeMapOn). Default on: anything but an explicit '0' counts
-  // as enabled, so a fresh install pilots the native map.
-  Future<void> _syncNativeMap() async {
-    bool on = true;
-    try {
-      final v = await _web.runJavaScriptReturningResult(
-        "localStorage.getItem('metro-native-map')",
-      );
-      final s = v?.toString() ?? '';
-      on = s != '0' && s != '"0"';
-    } catch (_) {}
-    if (!mounted) return;
-    if (on != _nativeMapOn) setState(() => _nativeMapOn = on);
+  // Tell the page which map keys have a packaged native raster
+  // (window._metroNativeMapKeys), so it can skip installing /
+  // downloading the web SVG exactly where the overlay covers it
+  // — and keep rendering vector everywhere else (Beijing plan
+  // map, cities without rasters, switch off).
+  void _pushNativeMapKeys() {
+    final keys = (_nativeMapOn && _mapAssets != null)
+        ? jsonEncode({for (final k in _mapAssets!.keys) k: true})
+        : '{}';
+    unawaited(
+      _web
+          .runJavaScript(
+            'window._metroNativeMapKeys = $keys;'
+            'window.metroApp && window.metroApp.nativeMapShellChanged &&'
+            'window.metroApp.nativeMapShellChanged()',
+          )
+          .catchError((Object _) {}),
+    );
   }
 
   @override
@@ -414,8 +450,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           },
           onPageFinished: (url) {
             _pushSystemDark();
-            unawaited(_syncLiquidGlass());
-            unawaited(_syncNativeMap());
+            unawaited(_syncSwitches());
             if (!_loaded || _loadError != null) {
               setState(() {
                 _loaded = true;
@@ -434,12 +469,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         'tabChanged',
         onMessageReceived: (message) {
           final key = _decodeMessage(message.message);
-          if (key is String &&
-              _tabs.any((t) => t.key == key) &&
-              key != _tab) {
-            setState(() => _tab = key);
-            unawaited(_syncLiquidGlass());
-            unawaited(_syncNativeMap());
+          if (key is String && _tabs.any((t) => t.key == key)) {
+            if (key != _tab) setState(() => _tab = key);
+            unawaited(_syncSwitches());
           }
         },
       )
@@ -466,7 +498,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           if (v is Map) {
             final t = v['bjType'];
             if (t is String &&
-                (t == 'track' || t == 'line') &&
+                (t == 'track' || t == 'line' || t == 'plan') &&
                 t != _bjMapType) {
               setState(() => _bjMapType = t);
             }
@@ -568,7 +600,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       });
     }
     _web.loadFlutterAsset('assets/web/index.html');
-    if (_kUseNativeMap) unawaited(_loadMapAssets());
+    // Native-map manifest loads lazily on first opt-in
+    // (_syncSwitches); with the switch off (the default) the
+    // native layer costs nothing at startup.
   }
 
   // Native map rasters (assets/maps/, rendered from the same source
@@ -584,15 +618,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           final a = MapAsset.fromJson(v);
           if (a != null) out[k.toString()] = a;
         });
-        if (mounted && out.isNotEmpty) setState(() => _mapAssets = out);
+        if (mounted && out.isNotEmpty) {
+          setState(() => _mapAssets = out);
+          _pushNativeMapKeys();
+          return;
+        }
       }
     } catch (_) {
-      // No native maps in this build; nothing to do.
+      // No native maps in this build; fall through so the page
+      // re-enables its vector map instead of skipping it for an
+      // overlay that will never appear.
     }
+    _mapAssets = const {};
+    _pushNativeMapKeys();
   }
 
-  String get _mapKey =>
-      _city == 'bj' ? (_bjMapType == 'line' ? 'bj-line' : 'bj-track') : _city;
+  String get _mapKey => _city == 'bj'
+      ? (_bjMapType == 'line'
+          ? 'bj-line'
+          : (_bjMapType == 'plan' ? 'bj-plan' : 'bj-track'))
+      : _city;
 
   Future<String?> _nativeMapTap(double x, double y, double rz) async {
     try {
@@ -976,20 +1021,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 bottom: 0,
                 child: _buildWebView(),
               ),
-              // Vector map (user 2026-11-29, #35): the native raster
-              // map (route 2, 2026-11-24) was wrong on device, so the
-              // overlay below is switched off via _kUseNativeMap and
-              // the map tab shows the WebView's own vector map. The
-              // page fetches each city's map.svg on demand from
-              // jsDelivr (IndexedDB-cached), inverts it itself in
-              // dark mode, and the strip shim's smooth-zoom
-              // interception keeps pinch/pan smooth during the
-              // gesture, committing the crisp vector render on
-              // finger-lift. Taps, station cards and start/destination
-              // picks are the page's own, so no proxy is needed.
-              // Falls back to the web map whenever no raster exists
-              // for the city, or when the user turned the native map
-              // off in Settings (_nativeMapOn).
+              // Native raster overlay (opt-in, default OFF): only
+              // built while the user enabled it in Settings, the
+              // map tab is showing, and a packaged raster exists
+              // for the city / Beijing map type. Otherwise the map
+              // tab is the WebView's own vector map (jsDelivr fetch,
+              // IndexedDB cache, smooth-zoom shim) and this layer
+              // does not exist at all — no decode, no touch
+              // interception. While active, the page skips
+              // installing its SVG (nativeMapActive in the web
+              // core), so the two never render stacked.
               if (_kUseNativeMap &&
                   _nativeMapOn &&
                   _loaded &&
@@ -1012,9 +1053,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     searchLabel: _searchLabels[_langIndex],
                     startLabel: _startLabels[_langIndex],
                     destLabel: _destLabels[_langIndex],
+                    // Open the web city list directly: showCityMenu
+                    // is the iOS-shell entry (its no-handler web
+                    // fallback is patched by the strip script, but
+                    // naming the destination here keeps the capsule
+                    // correct regardless of that patch).
                     onCapsuleTap: () => unawaited(
                       _web.runJavaScript(
-                        'window.metroApp && window.metroApp.showCityMenu()',
+                        'window.metroApp && (window.metroApp.setTab(\'more\'),'
+                        'window.metroApp.openSubPage(\'showCitySub\'))',
                       ),
                     ),
                     onSearchTap: () => unawaited(
