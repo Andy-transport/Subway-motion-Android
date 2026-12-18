@@ -149,7 +149,7 @@ if "mimarket" not in mtext:
     # so guard on the scheme itself; a second <queries> element is legal
     # and the manifest merger unions them.
     mtext = mtext.replace("<application", queries + "    <application", 1)
-mtext, n3 = re.subn(r'android:label="[^"]*"', 'android:label="城轨通"', mtext)
+mtext, n3 = re.subn(r'android:label="[^"]*"', 'android:label="轻地铁"', mtext)
 assert n3 == 1, "android:label pattern not found in manifest"
 perms = (
     '    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n'

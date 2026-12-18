@@ -710,12 +710,37 @@ SHIM = """<script>
     try {
       var inst = window.panzoom;
       if (inst && inst === patchedFor && orig) {
+        // Single-commit (2026-12-02, SVG Plan A follow-up): the old
+        // code committed with zoomAtPoint about the screen centre
+        // and then a panBy correction - two full re-rasterisations
+        // of the multi-MB SVG at every gesture end. Zoom about the
+        // pivot that lands the pan exactly on the virtual pan
+        // instead, so the commit is one setCTM / one repaint.
+        // The pivot formula is the inverse of the one the patched
+        // zoomAtPoint already uses during the gesture
+        // (vPan = rp - (rp - vPan_old) * k): P = (vPan - k*startPan)
+        // / (1-k), in px relative to the svg origin, then shifted
+        // into client coords with the cached gRect (the svg does
+        // not move mid-gesture). Pure-pan gestures (k === 1) have
+        // no pivot - they commit with panBy alone (also one
+        // repaint). The panBy below only fires for a >0.5px float
+        // residual; a sub-pixel error is invisible, so it is left.
         var r = gRect || svgEl.getBoundingClientRect();
-        orig.zoomAtPoint.call(inst, vZ, {
-          x: r.left + r.width / 2, y: r.top + r.height / 2
-        });
+        var k = (startZ && isFinite(startZ)) ? vZ / startZ : 1;
+        if (vZ !== startZ && Math.abs(1 - k) > 1e-9) {
+          var px = (vPan.x - k * startPan.x) / (1 - k) + r.left;
+          var py = (vPan.y - k * startPan.y) / (1 - k) + r.top;
+          orig.zoomAtPoint.call(inst, vZ, { x: px, y: py });
+        } else if (vZ !== startZ) {
+          orig.zoomAtPoint.call(inst, vZ, {
+            x: r.left + r.width / 2, y: r.top + r.height / 2
+          });
+        }
         var now = inst.getPan();
-        orig.panBy.call(inst, { x: vPan.x - now.x, y: vPan.y - now.y });
+        var dx = vPan.x - now.x, dy = vPan.y - now.y;
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+          orig.panBy.call(inst, { x: dx, y: dy });
+        }
       }
     } catch (e) { dead = true; }
     if (svgEl) {
