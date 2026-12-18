@@ -301,18 +301,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // the JS bridge is untouched (no new channel, no handler change).
   bool _liquidGlass = false;
 
-  // Shader quality tier for the tab bar's LiquidGlass. First-pass
-  // heuristic: flagship model -> high, everything else -> medium.
-  // The package itself degrades to blur-only if the shader fails
-  // to compile, so a wrong tier is a perf issue, not a crash.
-  LiquidGlassQuality _glassQuality = LiquidGlassQuality.medium;
+  // Shader quality tier for the tab bar's LiquidGlass: medium for
+  // every device (2026-12-18: flagship models no longer auto-upgrade
+  // to high — the GPU also carries map rendering, and medium is the
+  // safer default). The package itself degrades to blur-only if the
+  // shader fails to compile, so a wrong tier is a perf issue, not
+  // a crash.
+  final LiquidGlassQuality _glassQuality = LiquidGlassQuality.medium;
 
-  // Vector map (user 2026-11-29, #35): the native raster map (route 2,
-  // 2026-11-24) was wrong on device, so the native map is switched off
-  // and the map tab shows the WebView's own vector map again, like iOS.
-  // Flip this back to true to restore the raster overlay; the raster
-  // code (lib/native_map.dart, _loadMapAssets, _nativeMapTap) is kept.
-  static const bool _kUseNativeMap = false;
+  // Native raster map (route 2, 2026-11-24) was switched off on
+  // 2026-11-29 (#35, user: vector map) and re-enabled 2026-12-18
+  // (stage-0 pilot, user-approved): WebView SVG pinch/pan lag is the
+  // main jank source, so the 29 cities with packaged rasters render
+  // natively (lib/native_map.dart); cities without a raster fall
+  // back to the WebView vector map automatically. The Settings
+  // switch 'metro-native-map' (default on) is the escape hatch back
+  // to all-vector; see _syncNativeMap.
+  static const bool _kUseNativeMap = true;
+
+  // Mirror of the web Settings native-map switch (localStorage
+  // 'metro-native-map', default ON — only an explicit '0' disables).
+  // Same pattern as _liquidGlass: the web settings page is the
+  // single source of truth, read on page load + tab change, so
+  // toggling takes effect when the user leaves Settings.
+  bool _nativeMapOn = true;
 
   // The page resolves its "system" theme from the WebView's
   // prefers-color-scheme, which an Android WebView derives from the
@@ -357,15 +369,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (on != _liquidGlass) setState(() => _liquidGlass = on);
   }
 
-  // First-pass shader quality tier (see _glassQuality): flagship
-  // model name -> high, everything else -> medium.
-  Future<void> _resolveGlassQuality() async {
+  // Mirror the web native-map switch into the shell (see
+  // _nativeMapOn). Default on: anything but an explicit '0' counts
+  // as enabled, so a fresh install pilots the native map.
+  Future<void> _syncNativeMap() async {
+    bool on = true;
     try {
-      final info = await DeviceInfoPlugin().androidInfo;
-      if (info.model.toLowerCase().contains('ultra')) {
-        if (mounted) setState(() => _glassQuality = LiquidGlassQuality.high);
-      }
+      final v = await _web.runJavaScriptReturningResult(
+        "localStorage.getItem('metro-native-map')",
+      );
+      final s = v?.toString() ?? '';
+      on = s != '0' && s != '"0"';
     } catch (_) {}
+    if (!mounted) return;
+    if (on != _nativeMapOn) setState(() => _nativeMapOn = on);
   }
 
   @override
@@ -383,7 +400,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _resolveGlassQuality();
     _web = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       // The map's pinch zoom is handled inside the page (svg-pan-zoom).
@@ -399,6 +415,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           onPageFinished: (url) {
             _pushSystemDark();
             unawaited(_syncLiquidGlass());
+            unawaited(_syncNativeMap());
             if (!_loaded || _loadError != null) {
               setState(() {
                 _loaded = true;
@@ -422,6 +439,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               key != _tab) {
             setState(() => _tab = key);
             unawaited(_syncLiquidGlass());
+            unawaited(_syncNativeMap());
           }
         },
       )
@@ -970,8 +988,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               // finger-lift. Taps, station cards and start/destination
               // picks are the page's own, so no proxy is needed.
               // Falls back to the web map whenever no raster exists
-              // for the city (and now always, since the flag is off).
+              // for the city, or when the user turned the native map
+              // off in Settings (_nativeMapOn).
               if (_kUseNativeMap &&
+                  _nativeMapOn &&
                   _loaded &&
                   _loadError == null &&
                   _tab == 'map' &&
