@@ -71,7 +71,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Subway-tools-Android-1.0.0test3
+          name: Subway-Lite-Android-1.0.0test3
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
 
