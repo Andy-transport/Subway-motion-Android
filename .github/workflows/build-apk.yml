@@ -22,6 +22,10 @@ jobs:
           echo '3b96b7a008e4eea619d62440366ada3a6344c3be3d0ab3d4f385256aee1ca4fc  android-26c33-source.patch' | sha256sum -c -
           git apply --check android-26c33-source.patch
           git apply android-26c33-source.patch
+          echo 'ae784cc842702a8d6e6a501bba2b0ed99c50f84bd6824fb9c5c48a59c99f2a18  Subway-Lite-Android-26C33-Ride-and-Shortcuts-1.0.1.patch' | sha256sum -c -
+          git apply --check Subway-Lite-Android-26C33-Ride-and-Shortcuts-1.0.1.patch
+          git apply Subway-Lite-Android-26C33-Ride-and-Shortcuts-1.0.1.patch
+          node tests/android_via_time_test.cjs
       - run: bash tools/scaffold_android.sh
       - run: bash tools/prepare_web.sh
       - run: flutter pub get --enforce-lockfile
@@ -52,15 +56,17 @@ jobs:
           if grep -iFq 'CN=Android Debug' "$RUNNER_TEMP/cert.txt"; then exit 1; fi
           "$bt/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badge.txt"
           grep -Fq "package: name='com.andytransport.metro' versionCode='$((1000 + GITHUB_RUN_NUMBER))'" "$RUNNER_TEMP/badge.txt"
+          grep -Fq 'certificate SHA-256 digest: 5f1cda09060d86102ad806a7f84b3bf3da28903187af85ca255365ea18857d17' "$RUNNER_TEMP/cert.txt"
+          grep -Fq "versionName='1.0.1'" "$RUNNER_TEMP/apk-badging.txt"
           unzip -tq "$apk"
-          cp "$apk" Subway-Lite-Android-26C33-arm64.apk
-          sha256sum Subway-Lite-Android-26C33-arm64.apk > Subway-Lite-Android-26C33-arm64.apk.sha256
+          cp "$apk" Subway-Lite-Android-1.0.1-26C33-arm64.apk
+          sha256sum Subway-Lite-Android-1.0.1-26C33-arm64.apk > Subway-Lite-Android-1.0.1-26C33-arm64.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: Subway-Lite-Android-26C33-signed
+          name: Subway-Lite-Android-1.0.1-26C33-signed
           path: |
-            Subway-Lite-Android-26C33-arm64.apk
-            Subway-Lite-Android-26C33-arm64.apk.sha256
+            Subway-Lite-Android-1.0.1-26C33-arm64.apk
+            Subway-Lite-Android-1.0.1-26C33-arm64.apk.sha256
           if-no-files-found: error
   publish:
     needs: build
@@ -71,12 +77,22 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: Subway-Lite-Android-26C33-signed
+          name: Subway-Lite-Android-1.0.1-26C33-signed
       - name: Publish verified APK
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          sha256sum -c Subway-Lite-Android-26C33-arm64.apk.sha256
-          gh release create v1.0.0-android-26c33 Subway-Lite-Android-26C33-arm64.apk Subway-Lite-Android-26C33-arm64.apk.sha256 --target "$GITHUB_SHA" --latest=false --title 'Subway-Lite Android 26C33 (ARM64)' --notes '正式签名 ARM64 安装包，无需 Google Play。包含路线查询、通长、北京时刻表和新版列车图标。iOS 功能未完全对齐：地图为离线站点地图，灵动岛使用安卓通知替代，折叠屏与真机流畅度未验收。旧调试签名版无法直接覆盖升级，请先备份需要保留的数据。'
+          sha256sum -c Subway-Lite-Android-1.0.1-26C33-arm64.apk.sha256
+          gh release create v1.0.1-android-26c33 Subway-Lite-Android-1.0.1-26C33-arm64.apk Subway-Lite-Android-1.0.1-26C33-arm64.apk.sha256 --target "$GITHUB_SHA" --latest=true --title 'Subway-Lite Android 1.0.1 (26C33, ARM64)' --notes '正式签名 ARM64 安装包，无需 Google Play。新增出发和到达线路锁定、途经站规划和跨日时间传递，以及桌面长按的规划路线、搜索车站和时刻表入口。和上一份 26C33 正式包签名相同；旧调试签名版仍不能覆盖升级。安卓真机桌面与折叠屏未验收，功能尚未完全对齐 iOS。'
+      - name: Archive superseded 26C33 release without deleting assets or tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release view v1.0.1-android-26c33 --json isDraft,assets --jq '
+            select(.isDraft == false) | .assets[] | select(.name == "Subway-Lite-Android-1.0.1-26C33-arm64.apk" and .size > 0) | .name' | grep -Fxq 'Subway-Lite-Android-1.0.1-26C33-arm64.apk'
+          gh release edit v1.0.0-android-26c33 --draft=true
+          test "$(gh release view v1.0.0-android-26c33 --json isDraft --jq .isDraft)" = true
