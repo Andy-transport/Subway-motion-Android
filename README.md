@@ -1,59 +1,34 @@
-# Subway tools — Android
+# 轻地铁 · Android
 
-Flutter Android version of Subway tools (the iOS version lives in
-[Andy-transport/Subway-motion](https://github.com/Andy-transport/Subway-motion)).
+基于 Flutter 与 Android 系统 WebView。此移植以
+[iOS native-26h 的 26C33](https://github.com/Andy-transport/Subway-Lite/commit/8f12a0dc13d9fabef303928cea9db70e85c8a35d)
+为基准；打包默认锁定该 Git 提交，不从可变的 `test/structure` 取核心代码。
 
-## How it works
+- **国内可用方向**：直接安装 APK，不要求 Google 账号、Google 地图、Google Play 商店或 Google Play 服务。附近站使用 Android 系统 LocationManager；需要系统定位和用户授权。
+- **离线**：共用 iOS 的站点和路由核心，内置 51 份城市线网 SVG、74 张列车图及北京全天时刻表。部分规划图、实时简报等内容仍可能联网；不把“离线核心”称为“所有数据永不联网”。
+- **导航**：乘车、线网地图、搜索、备忘录、设置。时刻表从搜索进入，线路详情可切换列表与通长。备忘录支持同城途经站、逐段查询和本地保存，暂未复刻 iOS 的固定线路等进阶选项。
+- **液态玻璃**：设置 → 通用中的滑杆即时生效。Android 12+ 且非低内存、非地图页时尝试小范围折射；无硬件能力或开启减少动画／高对比度时使用静态半透明表面。不是 UIKit 的系统材质。
+- **行程提示**：安卓标准本地行程通知，无推送服务；需授权。更新由运行中的网页引擎提供，系统挂起后不保证实时。
+- **尚未对齐**：MapKit 的实景底图、iOS 灵动岛的系统呈现、Siri、Watch 版，以及全部 Swift 原生界面。需要在无 GMS 的实体机检查定位、手势和长时间运行表现。
 
-- The app itself is a thin Flutter shell: a full-screen WebView plus a
-  floating **Liquid-Glass-style tab bar** built in Flutter (backdrop blur +
-  saturation, translucent tint, specular top edge, soft shadow). Apple's
-  real Liquid Glass material does not exist on Android; this reproduces
-  its look, without the edge refraction.
-- All metro functionality (12 cities: Beijing, Shenyang, Shanghai, Harbin,
-  Dalian, Jinhua, Changzhou, Chongqing, Changchun, Shenzhen, Chengdu,
-  Qingdao — maps, route planning, station search, timetables, fares) comes
-  from the **same web core** as iOS. At build time, CI clones
-  Subway-motion, runs its `web/build_offline.py` to produce the
-  self-contained offline page, and bundles it under `assets/web/`, served
-  to the WebView through a localhost server. Web-core updates flow into
-  Android automatically on the next build; there is no second copy of the
-  data to maintain.
-- The web page stays in its own-UI mode on Android (no iOS native bridge):
-  web city menu, search and settings are used as-is. Only tab / city /
-  theme / language changes are forwarded to tint and relabel the glass
-  tab bar.
+## 构建和验证
 
-## Differences from iOS
-
-- **No Siri Shortcuts and no Apple Intelligence entry** — the Siri
-  settings row and sub-page are stripped from the web page at packaging
-  time (`tools/strip_apple_features.py`); the iOS repo is untouched.
-- No native per-city splash, Siri, Live Activities or native settings
-  screens. Nearby stations use HTML5 geolocation in the WebView.
-- The transit-app jump (打开一卡通 / 盛京通 / 深圳地铁 …) opens the app in
-  the phone's own app store instead of the Apple App Store: Xiaomi →
-  `mimarket://`, OPPO → `oppomarket://` (parameter `packagename`),
-  vivo → `vivomarket://`, other brands → the generic `market://`
-  intent, with an 应用宝 web page as last fallback. The page's App Store
-  fallback is patched to call the shell at packaging time; Apple-id →
-  Android package mapping lives in `lib/main.dart` (`_transitPackages`),
-  every package name verified against a real store/listing page.
-- The release APK from CI is signed with the debug key (the Flutter
-  template default), which is fine for sideload testing.
-
-## Build
-
-Trigger the **Build Android APK** workflow (Actions → workflow_dispatch).
-It scaffolds the `android/` platform folder with `flutter create`
-(generated files are not committed), prepares the web assets, and builds
-`app-release.apk` as a workflow artifact.
-
-Local equivalents, with Flutter installed:
+GitHub Actions 的 **Build Android APK** 使用 Flutter 3.50.1 与 Java 21。
+本地需另行安装 Android SDK（平台 36）、该版本 Flutter 及 Python 3：
 
 ```bash
-bash tools/scaffold_android.sh   # generates android/ and patches it
-bash tools/prepare_web.sh        # fills assets/web/ from Subway-motion
+bash tools/scaffold_android.sh
+bash tools/prepare_web.sh
 flutter pub get
-flutter build apk --release
+flutter analyze
+flutter build apk --debug --target-platform android-arm64
+```
+
+预览 APK 使用本地调试签名，不能覆盖不同签名的旧版。发布用的签名由仓库
+现有 CI 管理，不随源码或测试 APK 交付。
+
+网页核心离线冒烟测试（非 Android 真机）：
+
+```bash
+CHROMIUM_PATH=/path/to/chromium python tests/android_web_smoke.py
 ```

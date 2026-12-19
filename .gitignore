@@ -2,7 +2,6 @@
 .dart_tool/
 .packages
 build/
-pubspec.lock
 
 # Generated Android platform folder (rebuilt in CI by tools/scaffold_android.sh)
 android/
@@ -20,3 +19,9 @@ assets/web/*
 # Native map rasters are decoded from tools/maps_b64/ at build time
 assets/maps/*.webp
 assets/maps/t2/*.webp
+
+# Python test bytecode
+__pycache__/
+
+# Generated Flutter plugin metadata
+.flutter-plugins-dependencies

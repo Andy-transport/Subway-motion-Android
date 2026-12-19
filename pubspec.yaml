@@ -65,5 +65,6 @@ flutter:
   uses-material-design: true
   assets:
     - assets/web/
+    - assets/web/citymaps/
     - assets/maps/
     - assets/maps/t2/
