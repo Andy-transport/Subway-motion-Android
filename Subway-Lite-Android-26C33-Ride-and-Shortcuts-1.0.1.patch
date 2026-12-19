@@ -1,0 +1,592 @@
+diff --git a/PARITY-26C33.md b/PARITY-26C33.md
+index ca41988..02e86ef 100644
+--- a/PARITY-26C33.md
++++ b/PARITY-26C33.md
+@@ -12,4 +12,8 @@
+ | 显示与设置 | 调节玻璃、矢量单层、静态降级、深浅主题基础 | iOS 设置项逐项对应、安卓折叠横竖及分屏、动态文字、无 GMS 真机性能 |
+ | 平台专属 | 不尝试移植 Apple 私有 API | 用系统快捷方式、安卓桌面组件及兼容通知代替 Siri/灵动岛；手表、本地 AI、设计工具仍需单独评估 |
+ 
+-下一个代码批次优先处理「乘车」原生查询差异，然后是桌面快捷方式与行程通知生命周期。真实底图需要明确可用离线数据的授权；未经同意不接入收费或收集位置的第三方地图服务。
++本轮补齐「乘车」换乘站起讫线路选择与取消锁定，并从乘车页面直接进入途经站规划。途经站规划顺序传递日期和到站时间，资料不全时标为时刻待确认，不影响乘车查询原有的日期、时间或线路条件。途经站仍需在表单输入，未增加逐站线路锁定或反向到达时间规划。
++
++新增 Android 桌面长按入口：规划路线、搜索车站、查看时刻表。通过系统启动器的动态快捷方式打开应用内页面，不需要 Google Play 服务；这不等同于 Siri 在后台直接回答。需在支持快捷方式的真机桌面进一步验证。
++
++后续优先行程通知生命周期与折叠屏布局。真实底图需要明确可用离线数据的授权；未经同意不接入收费或收集位置的第三方地图服务。
+diff --git a/lib/main.dart b/lib/main.dart
+index 30e72ae..305d2bd 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -280,6 +280,52 @@ class HomePage extends StatefulWidget {
+ 
+ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+   late final WebViewController _web;
++  static const _launcherShortcuts = MethodChannel('metro/launcher_shortcuts');
++  bool _shortcutWebReady = false;
++  bool _shortcutDraining = false;
++  bool _shortcutDirty = false;
++
++  // Cold intents can arrive before Flutter or Vue is ready. The native side
++  // keeps the latest request until this page acknowledges that it opened.
++  Future<void> _drainLauncherShortcut() async {
++    if (!mounted || !_shortcutWebReady || !Platform.isAndroid) return;
++    if (_shortcutDraining) {
++      _shortcutDirty = true;
++      return;
++    }
++    _shortcutDraining = true;
++    try {
++      do {
++        _shortcutDirty = false;
++        final request =
++            await _launcherShortcuts.invokeMapMethod<String, Object?>('peek');
++        if (!mounted || !_shortcutWebReady || request == null) return;
++        final id = request['id'];
++        final target = request['target'];
++        if (id is! int ||
++            target is! String ||
++            !const {'ride', 'search', 'timetable'}.contains(target)) {
++          return;
++        }
++        final result = await _web.runJavaScriptReturningResult(
++          'Boolean(window.metroApp?.androidOpenShortcut(${jsonEncode(target)}))',
++        );
++        if (result == true || result == 'true') {
++          if (!mounted) return;
++          await _launcherShortcuts.invokeMethod<void>('ack', {'id': id});
++        }
++      } while (mounted && _shortcutWebReady && _shortcutDirty);
++    } on MissingPluginException {
++      // Running a test shell without the launcher channel.
++    } on PlatformException {
++      // A WebView reload can interrupt this call; the mount signal retries.
++    } finally {
++      _shortcutDraining = false;
++      if (_shortcutDirty && mounted && _shortcutWebReady) {
++        unawaited(_drainLauncherShortcut());
++      }
++    }
++  }
+   // The web page lands on the transfer tab at mount (and after
+   // every city switch). Starting the shell on 'map' let the
+   // native-map overlay cover the transfer page whenever
+@@ -502,6 +548,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+ 
+   @override
+   void didChangeAppLifecycleState(AppLifecycleState state) {
++    if (state == AppLifecycleState.resumed) {
++      unawaited(_drainLauncherShortcut());
++    }
+     if (!_speedRequested) return;
+     if (state == AppLifecycleState.resumed) {
+       unawaited(_startSpeedStream());
+@@ -514,6 +563,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+ 
+   @override
+   void dispose() {
++    if (Platform.isAndroid) _launcherShortcuts.setMethodCallHandler(null);
+     _speedRequested = false;
+     unawaited(_stopSpeedStream());
+     WidgetsBinding.instance.removeObserver(this);
+@@ -535,6 +585,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+       ..setNavigationDelegate(
+         NavigationDelegate(
+           onPageStarted: (url) {
++            _shortcutWebReady = false;
+             _pushSystemDark();
+           },
+           onPageFinished: (url) {
+@@ -554,6 +605,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+           },
+         ),
+       )
++      ..addJavaScriptChannel(
++        'launcherShortcutsReady',
++        onMessageReceived: (_) {
++          _shortcutWebReady = true;
++          unawaited(_drainLauncherShortcut());
++        },
++      )
+       ..addJavaScriptChannel(
+         'tabChanged',
+         onMessageReceived: (message) {
+@@ -721,6 +779,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+         return uris;
+       });
+     }
++    if (Platform.isAndroid) {
++      _launcherShortcuts.setMethodCallHandler((call) async {
++        if (call.method == 'pending') unawaited(_drainLauncherShortcut());
++      });
++    }
+     _web.loadFlutterAsset('assets/web/index.html');
+     // Native-map manifest loads lazily on first opt-in
+     // (_syncSwitches); with the switch off (the default) the
+diff --git a/pubspec.yaml b/pubspec.yaml
+index ea2b771..561dbc8 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -3,7 +3,7 @@ description: >-
+   Subway tools for Android - 12-city metro map, route planning, station
+   search and timetables. Flutter shell reusing the Subway-motion web core.
+ publish_to: 'none'
+-version: 1.0.0+1
++version: 1.0.1+1
+ 
+ environment:
+   sdk: '>=3.5.0 <4.0.0'
+diff --git a/tests/android_via_time_test.cjs b/tests/android_via_time_test.cjs
+new file mode 100644
+index 0000000..266a1fd
+--- /dev/null
++++ b/tests/android_via_time_test.cjs
+@@ -0,0 +1,51 @@
++const fs = require('node:fs');
++const path = require('node:path');
++const assert = require('node:assert/strict');
++
++// Import just the Vue methods, then use a deterministic timetable fixture.
++const source = fs.readFileSync(path.join(__dirname, '../tools/android_notes_methods.js'), 'utf8');
++const methods = new Function('return ({' + source + '})')();
++function exercise(mode) {
++  const calls = [];
++  const fromLine = {key: '1'};
++  const toLine = {key: '2'};
++  const app = {
++    ...methods,
++    lang: 'zh', city: 'bj', androidNoteText: 'A → B → C',
++    searchDate: '2026-12-18', departTime: '23:52', fromLine, toLine,
++    resolveStation: n => ({n}), t: s => s, li: a => a[0],
++    departBase() { return new Date(this.searchDate + 'T' + this.departTime + ':00'); },
++    fmtTime: d => d.toTimeString().slice(0, 5),
++    fmtDate: d => [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-'),
++    findRoutes(a, b) {
++      assert.equal(this.fromLine, null);
++      assert.equal(this.toLine, null);
++      calls.push([a, b, this.searchDate, this.departTime]);
++      return [{minutes: 13, segments: [{name: '1', line: '1'}]}];
++    },
++    routeServiceInfo(r) {
++      const rank = mode === 'closed' && calls.length === 2 ? 3
++        : mode === 'unknown' && calls.length === 1 ? 2 : 0;
++      return {rank, effMinutes: r.minutes};
++    },
++    routeTimeText() { return this.departTime + ' → ' + this.fmtTime(new Date(+this.departBase() + 13 * 60000)); },
++    routeMinutesText: r => r.minutes + '分钟', lineName: x => x,
++  };
++  app.androidPlanNote();
++  assert.deepEqual(calls, [['A','B','2026-12-18','23:52'], ['B','C','2026-12-19','00:05']]);
++  assert.equal(app.departTime, '23:52');
++  assert.equal(app.searchDate, '2026-12-18');
++  assert.equal(app.fromLine, fromLine);
++  assert.equal(app.toLine, toLine);
++  return app;
++}
++const valid = exercise('known');
++assert.deepEqual(valid.androidNotePlan.legs.map(x => x.time), ['23:52 → 00:05','00:05 → 00:18']);
++assert.equal(valid.androidNotePlan.estimated, false);
++const unknown = exercise('unknown');
++assert.equal(unknown.androidNotePlan.estimated, true);
++assert(unknown.androidNotePlan.legs.every(x => x.time === '时刻待确认'));
++const closed = exercise('closed');
++assert.equal(closed.androidNotePlan, null);
++assert.equal(closed.androidNoteError, 'notes.errNoRoute');
++console.log('Via planner: date rollover, unknown timetable, failed route and input preservation passed');
+diff --git a/tests/android_web_smoke.py b/tests/android_web_smoke.py
+index b829759..3435ace 100644
+--- a/tests/android_web_smoke.py
++++ b/tests/android_web_smoke.py
+@@ -32,6 +32,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=asset
+         page.add_init_script("""
+           window.androidGlass = {postMessage: v => { window.testGlass = +v }};
+           window.androidTrip = {postMessage: v => { window.testTrip = JSON.parse(v) }};
++          window.launcherShortcutsReady = {postMessage: v => { window.testShortcutsReady = v }};
+         """)
+         page.route("**/*", lambda route: route.continue_()
+                    if route.request.url.startswith(origin + "/") else route.abort())
+@@ -40,6 +41,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=asset
+         page.goto(origin + "/index.html", wait_until="domcontentloaded")
+         page.wait_for_function("window.metroApp && window.metroApp.stations.length > 0")
+         assert page.evaluate("metroApp.city") == "bj"
++        assert page.evaluate("testShortcutsReady") == "ready"
++        assert page.evaluate("metroApp.androidOpenShortcut('timetable')")
++        page.locator("#timetablePanel").wait_for(state="visible")
++        page.evaluate("metroApp.pickFor = 'from'")
++        assert page.evaluate("metroApp.androidOpenShortcut('search') && metroApp.pickFor === null")
++        page.locator("#stationPanel").wait_for(state="visible")
++        assert page.evaluate("metroApp.androidOpenShortcut('ride')")
++        page.locator("#transferPanel").wait_for(state="visible")
++        assert page.evaluate("!metroApp.androidOpenShortcut('constructor') && metroApp.tab === 'transfer'")
+         result = page.evaluate("""() => {
+           const app = window.metroApp;
+           app.departTime = '10:00';
+@@ -66,12 +76,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=asset
+           const svg = await app.ensureMap('sz', true);
+           return svg?.includes('<svg') && app.mapState.sz === 'ready';
+         }"""), "Shenzhen SVG did not load from bundled assets"
+-        page.evaluate("metroApp.setTab('notes')")
++        page.evaluate("""() => {
++          metroApp.fromQuery = '西直门';
++          metroApp.toQuery = '国贸';
++          metroApp.fromStation = metroApp.resolveStation('西直门');
++          metroApp.toStation = metroApp.resolveStation('国贸');
++          metroApp.searchDate = '2026-12-18';
++          metroApp.setTab('transfer');
++        }""")
++        from_line = page.locator("#android-from-line")
++        from_line.select_option("2")
++        assert page.evaluate("metroApp.fromLine?.key") == "2"
++        from_line.select_option("")
++        assert page.evaluate("metroApp.fromLine") is None
++        page.get_by_role("button", name="添加途经站", exact=True).click()
+         page.locator("#android-notes").wait_for(state="visible")
++        assert page.locator("#android-note-input").input_value() == "西直门 →  → 国贸"
++        assert page.locator("#android-note-input").evaluate("(input) => input.selectionStart") == 6
+         page.locator("#android-note-input").fill("西直门 → 东直门 → 国贸")
+         page.get_by_role("button", name="搜索行程", exact=True).click()
+         assert page.evaluate("metroApp.androidNotePlan?.legs.length") == 2
++        times = page.evaluate("metroApp.androidNotePlan.legs.map(x => x.time.split(' → '))")
++        assert times[0][0] == "10:00" and len(times[0]) == len(times[1]) == 2 and times[0][1] == times[1][0], times
+         assert page.evaluate("metroApp.departTime") == "10:00"
++        assert page.evaluate("metroApp.searchDate") == "2026-12-18"
++        assert page.evaluate("metroApp.fromQuery === '西直门' && metroApp.toQuery === '国贸'")
+         page.get_by_role("button", name="保存", exact=True).click()
+         assert page.evaluate("JSON.parse(localStorage.getItem('metro-android-notes'))[0].stations.length") == 3
+         page.evaluate("metroApp.setTab('stations')")
+diff --git a/tools/LauncherShortcuts.kt b/tools/LauncherShortcuts.kt
+new file mode 100644
+index 0000000..d23de82
+--- /dev/null
++++ b/tools/LauncherShortcuts.kt
+@@ -0,0 +1,91 @@
++package com.andytransport.metro
++
++import android.app.Activity
++import android.content.Intent
++import android.content.pm.ShortcutInfo
++import android.content.pm.ShortcutManager
++import android.graphics.drawable.Icon
++import android.os.Build
++import io.flutter.plugin.common.BinaryMessenger
++import io.flutter.plugin.common.MethodChannel
++
++private const val ACTION = "com.andytransport.metro.OPEN_SHORTCUT"
++private const val EXTRA = "shortcut_destination"
++
++internal class LauncherShortcuts(private val activity: Activity) {
++    private var channel: MethodChannel? = null
++    private var nextId = 0
++    private var pending: ShortcutRequest? = null
++
++    private data class ShortcutRequest(val id: Int, val destination: String)
++    private data class Shortcut(val key: String, val zh: String, val hant: String, val en: String, val icon: Int)
++    private val shortcuts = listOf(
++        Shortcut("ride", "规划路线", "規劃路線", "Plan a route", android.R.drawable.ic_menu_directions),
++        Shortcut("search", "搜索车站", "搜尋車站", "Find a station", android.R.drawable.ic_menu_search),
++        Shortcut("timetable", "查看时刻表", "查看時刻表", "Timetable", android.R.drawable.ic_menu_recent_history),
++    )
++
++    fun register(messenger: BinaryMessenger) {
++        channel = MethodChannel(messenger, "metro/launcher_shortcuts").also { bridge ->
++            bridge.setMethodCallHandler { call, result ->
++                when (call.method) {
++                    "peek" -> result.success(pending?.let { mapOf("id" to it.id, "target" to it.destination) })
++                    "ack" -> {
++                        if (pending?.id == call.argument<Int>("id")) pending = null
++                        result.success(null)
++                    }
++                    else -> result.notImplemented()
++                }
++            }
++        }
++        accept(activity.intent)
++        publish()
++    }
++
++    fun accept(intent: Intent?) {
++        if (intent?.action != ACTION) return
++        val destination = intent.getStringExtra(EXTRA) ?: return
++        if (shortcuts.none { it.key == destination }) return
++        intent.removeExtra(EXTRA) // Do not replay when the embedding is reattached.
++        pending = ShortcutRequest(++nextId, destination)
++        channel?.invokeMethod("pending", null)
++    }
++
++    fun detach() {
++        channel?.setMethodCallHandler(null)
++        channel = null
++    }
++
++    private fun publish() {
++        if (Build.VERSION.SDK_INT < 25) return
++        val manager = activity.getSystemService(ShortcutManager::class.java) ?: return
++        val locale = activity.resources.configuration.locales[0]
++        val traditional = locale.script == "Hant" || locale.country in listOf("TW", "HK", "MO")
++        try {
++            val mine = shortcuts.map { it.key }.toSet()
++            val others = manager.dynamicShortcuts.filterNot { it.id in mine }
++            val available = (manager.maxShortcutCountPerActivity - others.size).coerceAtLeast(0)
++            val definitions = shortcuts.take(available).mapIndexed { rank, shortcut ->
++                val label = when {
++                    locale.language != "zh" -> shortcut.en
++                    traditional -> shortcut.hant
++                    else -> shortcut.zh
++                }
++                ShortcutInfo.Builder(activity, shortcut.key)
++                    .setActivity(activity.componentName)
++                    .setShortLabel(label)
++                    .setIcon(Icon.createWithResource(activity, shortcut.icon))
++                    .setRank(rank)
++                    .setIntent(Intent(ACTION).setComponent(activity.componentName)
++                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
++                        .putExtra(EXTRA, shortcut.key))
++                    .build()
++            }
++            manager.setDynamicShortcuts(others + definitions)
++        } catch (_: IllegalStateException) {
++            // Some launchers disallow publication while the device is locked.
++        } catch (_: SecurityException) {
++            // The app still works without launcher shortcuts.
++        }
++    }
++}
+diff --git a/tools/android_notes.html b/tools/android_notes.html
+index bb4564d..2045787 100644
+--- a/tools/android_notes.html
++++ b/tools/android_notes.html
+@@ -13,11 +13,12 @@
+     <ol>
+       <li v-for="(leg, i) in androidNotePlan.legs" :key="i">
+         <b>{{ stNameStr(leg.from) }} → {{ stNameStr(leg.to) }}</b>
+-        <div>{{ leg.lines }} · {{ routeMinutesText(leg.route) }}</div>
+-        <div>{{ routeTimeText(leg.route) }}</div>
++        <div>{{ leg.lines }} · {{ leg.duration }}</div>
++        <div>{{ leg.time }}</div>
+       </li>
+     </ol>
+-    <strong>{{ t('notes.total') }} · {{ androidNotePlan.minutes }} {{ lang === 'en' ? 'min' : '分钟' }}</strong>
++    <strong>{{ t('notes.total') }} · {{ androidNotePlan.estimated ? li(['约', '約', 'approx.']) : '' }}
++      {{ androidNotePlan.minutes }} {{ li(['分钟', '分鐘', 'min']) }}</strong>
+     <button type="button" @click="androidShowNoteMap">{{ t('tab.map') }}</button>
+   </template>
+   <h3>{{ t('notes.saved') }}</h3>
+diff --git a/tools/android_notes_methods.js b/tools/android_notes_methods.js
+index 1bb6b3c..dd9cb4e 100644
+--- a/tools/android_notes_methods.js
++++ b/tools/android_notes_methods.js
+@@ -1,3 +1,20 @@
++androidOpenViaPlanner() {
++  const from = this.fromQuery.trim();
++  const to = this.toQuery.trim();
++  // Don't replace an unfinished note unless a Ride endpoint is supplied.
++  if (from || to) {
++    this.androidNoteText = [from, '', to].join(' → ');
++    this.androidNotePlan = null;
++    this.androidNoteError = '';
++  }
++  this.setTab('notes');
++  this.$nextTick(() => {
++    const input = document.getElementById('android-note-input');
++    if (!input) return;
++    input.focus();
++    if (from || to) input.setSelectionRange(from.length + 3, from.length + 3);
++  });
++},
+ androidNoteStations() {
+   const parts = this.androidNoteText.split(/[→、，,\n]+/).map(s => s.trim()).filter(Boolean);
+   if (parts.length < 2 || parts.length > 10) {
+@@ -39,7 +56,9 @@ androidPlanNote() {
+   if (!parsed.names) { this.androidNoteError = parsed.error; return; }
+   const names = parsed.names;
+   const legs = [];
+-  const saved = [this.departTime, this.fromLine, this.toLine];
++  const saved = [this.departTime, this.searchDate, this.fromLine, this.toLine];
++  let cursor = this.departBase();
++  let estimated = false;
+   let minutes = 0;
+   try {
+     // Reuse the shared route engine and its operating-hours ranking.
+@@ -47,21 +66,29 @@ androidPlanNote() {
+     this.fromLine = this.toLine = null;
+     for (let i = 1; i < names.length; i++) {
+       const from = names[i - 1], to = names[i];
++      this.departTime = this.fmtTime(cursor);
++      this.searchDate = this.fmtDate(cursor);
+       const route = this.findRoutes(from, to)[0];
+       const state = route && this.routeServiceInfo(route);
+       if (!route || (state && state.rank === 3)) {
+         this.androidNoteError = this.t('notes.errNoRoute', {a: from, b: to});
+         return;
+       }
+-      minutes += state ? state.effMinutes : route.minutes;
+-      this.departTime = this.routeTimeText(route).split('→').pop().trim();
+-      legs.push({from, to, route, lines: route.segments.filter(s => !s.virtual)
++      const legMinutes = state ? state.effMinutes : route.minutes;
++      estimated ||= !state || state.rank > 1;
++      const time = estimated ? this.li(['时刻待确认', '時刻待確認', 'Timetable to be confirmed'])
++        : this.routeTimeText(route);
++      const duration = estimated ? this.li(['约{n}分钟', '約{n}分鐘', 'approx. {n} min'])
++        .replace('{n}', String(legMinutes)) : this.routeMinutesText(route);
++      minutes += legMinutes;
++      cursor = new Date(cursor.getTime() + legMinutes * 60000);
++      legs.push({from, to, route, time, duration, lines: route.segments.filter(s => !s.virtual)
+         .map(s => this.lineName(s.name, s.line)).join(' → ')});
+     }
+   } finally {
+-    [this.departTime, this.fromLine, this.toLine] = saved;
++    [this.departTime, this.searchDate, this.fromLine, this.toLine] = saved;
+   }
+-  this.androidNotePlan = {text: this.androidNoteText, city: this.city, legs, minutes};
++  this.androidNotePlan = {text: this.androidNoteText, city: this.city, legs, minutes, estimated};
+ },
+ androidShowNoteMap() {
+   const plan = this.androidNotePlan;
+diff --git a/tools/android_overlay.py b/tools/android_overlay.py
+index 69459dd..398e755 100644
+--- a/tools/android_overlay.py
++++ b/tools/android_overlay.py
+@@ -190,13 +190,46 @@ checked_replace('<div id="searchPill" class="glass"', geo_html +
+ 
+ checked_replace('<div id="stationPanel" v-show="showStations">', notes_html +
+     '<div id="stationPanel" v-show="showStations">')
++ride_search = """<button class="tr-search" @click="doSearch">{{ t('tr.search') }}</button>"""
++checked_replace(ride_search, ride_search + """
++  <button id="android-via-entry" type="button" @click="androidOpenViaPlanner">
++    {{ li(['添加途经站', '加入途經站', 'Add stops']) }}
++  </button>""")
++for side, labels in (("from", "['指定出发线路', '指定出發路線', 'Departure line']"),
++                     ("to", "['指定到达线路', '指定到達路線', 'Arrival line']")):
++    anchor = f'<span class="tr-field-lines" v-if="{side}Station && (nativeApp || {side}Line)"'
++    selector = f"""
++      <select v-if="!nativeApp && {side}Station && ({side}Line || searchStationLines({side}Station.n).length > 1)"
++        id="android-{side}-line" class="android-ride-line" :aria-label="li({labels})"
++        :value="{side}Line ? {side}Line.key : ''"
++        @change="$event.target.value ? pinLine('{side}', $event.target.value) : clearLine('{side}')">
++        <option value="">{{{{ li(['不限线路', '不限路線', 'Any line']) }}}}</option>
++        <option v-for="line in searchStationLines({side}Station.n)" :key="line.key" :value="line.key">
++          {{{{ lineName(line.name, line.key) }}}}
++        </option>
++      </select>"""
++    checked_replace(anchor, selector + anchor.replace("(nativeApp || " + side + "Line)", "nativeApp"))
+ checked_replace('<div class="sp-pick" v-if="pickFor">', """<button v-if="!pickFor" type="button"
+   class="android-timetable-entry" @click="setTab('timetable')">{{ t('tab.timetable') }}</button>
+   <div class="sp-pick" v-if="pickFor">""")
+ old_tab = """<div class="tab" :class="{ active: tab==='timetable' }" @click="setTab('timetable')">"""
+ checked_replace(old_tab, """<div class="tab" :class="{ active: tab==='notes' }" @click="setTab('notes')">""")
+ checked_replace("<span>{{ t('tab.timetable') }}</span>", "<span>{{ t('tab.notes') }}</span>")
++mounted_bridge = "window.metroApp = vm; // native UITabBar calls metroApp.setTab(key)"
++checked_replace(mounted_bridge, mounted_bridge + """
++          if (window.launcherShortcutsReady) window.launcherShortcutsReady.postMessage('ready');""")
+ checked_replace("setTab(t) {", notes_methods + geo_methods + r"""
++          androidOpenShortcut(target) {
++            switch (target) {
++              case 'ride': this.setTab('transfer'); return true;
++              case 'search':
++                this.pickFor = null;
++                this.setTab('stations');
++                return true;
++              case 'timetable': this.setTab('timetable'); return true;
++              default: return false;
++            }
++          },
+           androidLoadFullTimetable() {
+             if (this.androidFullTT !== null || this._androidFullTTLoading) return;
+             this._androidFullTTLoading = true;
+@@ -339,6 +372,10 @@ html.dark #android-notes { background: #17171a; color: #f5f5f7; }
+   color: inherit; background: transparent;
+ }
+ .android-notes-actions, .android-note-entry { display: flex; flex-wrap: wrap; gap: 8px; }
++#android-via-entry { min-height: 44px; margin: 2px 12px 8px; border: 0; border-radius: 12px;
++  padding: 8px 14px; background: transparent; color: inherit; font: inherit; text-decoration: underline; }
++.android-ride-line { min-height: 40px; max-width: 100%; padding: 4px 8px;
++  color: inherit; font: inherit; background: transparent; border: 1px solid currentColor; border-radius: 8px; }
+ #android-notes li { margin-bottom: 12px; }
+ .android-timetable-entry { align-self: start; position: relative; margin-left: 16px; }
+ .android-full-timetable { margin: 12px 16px; padding: 12px; border: 1px solid #8886; border-radius: 16px; }
+diff --git a/tools/patch_android.py b/tools/patch_android.py
+index 1757f3c..1df57d4 100644
+--- a/tools/patch_android.py
++++ b/tools/patch_android.py
+@@ -4,8 +4,8 @@
+ - applicationId / namespace -> com.andytransport.metro (matches the iOS
+   bundle id; Android and iOS namespaces are independent)
+ - app label -> "Subway tools"
+-- versionName -> "1.0.0" (Android follows the iOS 1.0.0 release
+-  number since 2026-12-13; pubspec keeps 1.0.0+1, the template's
++- versionName -> "1.0.1" (Android follows the iOS 1.0.1 release
++  number since 2026-12-13; pubspec keeps 1.0.1+1, the template's
+   flutter.versionName assignment is replaced below)
+ - AGP is deliberately NOT pinned here: it comes from the
+   `flutter create` template of the Flutter version pinned in the
+@@ -45,21 +45,21 @@ assert n2 == 1, "applicationId pattern not found in app gradle file"
+ # versionName: pin to the Android version string (kept in step with
+ # ANDROID_VERSION in strip_apple_features.py, which sets the in-app
+ # displayed version). The Flutter template assigns
+-# versionName = flutter.versionName (pubspec's "1.0.0"), so replace
++# versionName = flutter.versionName (pubspec's "1.0.1"), so replace
+ # that assignment; the old insert-after-applicationId approach never
+ # fired because the template already contains the word versionName.
+ # Fall back to inserting when no versionName line exists at all.
+ new, nvn = re.subn(
+-    r"versionName\s*=\s*flutter\.versionName", 'versionName = "1.0.0"', new
++    r"versionName\s*=\s*flutter\.versionName", 'versionName = "1.0.1"', new
+ )
+ if nvn == 0:
+     new, nvn = re.subn(
+-        r"versionName\s+flutter\.versionName", 'versionName "1.0.0"', new
++        r"versionName\s+flutter\.versionName", 'versionName "1.0.1"', new
+     )
+ if nvn == 0 and "versionName" not in new:
+     new = new.replace(
+         'applicationId = "com.andytransport.metro"',
+-        'applicationId = "com.andytransport.metro"\n        versionName = "1.0.0"',
++        'applicationId = "com.andytransport.metro"\n        versionName = "1.0.1"',
+         1,
+     )
+ gradle.write_text(new, encoding="utf-8")
+@@ -213,11 +213,24 @@ ktext, n_main = re.subn(
+     r"class MainActivity\s*:\s*FlutterActivity\(\s*\)\s*(?:\{\s*\})?",
+     """class MainActivity : FlutterActivity() {
+     private val mapFileExport by lazy { MapFileExport(this) }
++    private val launcherShortcuts by lazy { LauncherShortcuts(this) }
+ 
+     override fun configureFlutterEngine(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
+         super.configureFlutterEngine(flutterEngine)
+         TripNotification(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)
+         mapFileExport.register(flutterEngine.dartExecutor.binaryMessenger)
++        launcherShortcuts.register(flutterEngine.dartExecutor.binaryMessenger)
++    }
++
++    override fun onNewIntent(intent: android.content.Intent) {
++        super.onNewIntent(intent)
++        setIntent(intent)
++        launcherShortcuts.accept(intent)
++    }
++
++    override fun cleanUpFlutterEngine(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
++        launcherShortcuts.detach()
++        super.cleanUpFlutterEngine(flutterEngine)
+     }
+ 
+     @Suppress("DEPRECATION")
+@@ -231,7 +244,7 @@ ktext, n_main = re.subn(
+ )
+ assert n_main == 1, "MainActivity Flutter registration not found"
+ dest.write_text(ktext, encoding="utf-8")
+-for filename in ("TripNotification.kt", "MapFileExport.kt"):
++for filename in ("TripNotification.kt", "MapFileExport.kt", "LauncherShortcuts.kt"):
+     shutil.copyfile(pathlib.Path(__file__).with_name(filename), dest_dir / filename)
+ 
+ if dest.resolve() != src.resolve():
+diff --git a/tools/strip_apple_features.py b/tools/strip_apple_features.py
+index 6139af4..af81985 100644
+--- a/tools/strip_apple_features.py
++++ b/tools/strip_apple_features.py
+@@ -110,7 +110,7 @@ import pathlib
+ import re
+ import sys
+ 
+-ANDROID_VERSION = "1.0.0"
++ANDROID_VERSION = "1.0.1"
+ 
+ path = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "assets/web/index.html")
+ html = path.read_text(encoding="utf-8")
