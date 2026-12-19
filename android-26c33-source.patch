@@ -1,0 +1,1684 @@
+diff --git a/lib/main.dart b/lib/main.dart
+index b793c82..30e72ae 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -102,15 +102,15 @@ class _TabSpec {
+ }
+ 
+ const List<_TabSpec> _tabs = [
+-  _TabSpec('transfer', 'transfer', ['换乘', '換乘', 'Transfer']),
+-  _TabSpec('map', 'map', ['线路图', '線路圖', 'Map']),
+-  _TabSpec('stations', 'search', ['车站', '車站', 'Stations']),
+-  _TabSpec('timetable', 'timetable', ['时刻表', '時刻表', 'Timetable']),
++  _TabSpec('transfer', 'transfer', ['乘车', '乘車', 'Ride']),
++  _TabSpec('map', 'map', ['线网地图', '線網地圖', 'Map']),
++  _TabSpec('stations', 'search', ['搜索', '搜索', 'Search']),
++  _TabSpec('notes', 'notes', ['备忘录', '備忘錄', 'Notes']),
+   // No Structure tab on Android (user, 2026-11-22): the iOS test
+   // version has it, but Android stays at five tabs; the structure
+   // panel and its image data are stripped from the page at packaging
+   // time (tools/strip_apple_features.py).
+-  _TabSpec('more', 'settings', ['更多', '更多', 'More']),
++  _TabSpec('more', 'settings', ['设置', '設置', 'Settings']),
+ ];
+ 
+ // City theme colours (same values as the web core per-city themes).
+@@ -298,13 +298,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+   String _bjMapType = 'track';
+   Map<String, MapAsset>? _mapAssets;
+ 
+-  // Liquid glass master switch (2026-12-02, default OFF): the web
+-  // settings page owns the toggle (localStorage 'metro-liquid-glass',
+-  // Settings -> Liquid Glass); the shell mirrors it here so the
+-  // native tab bar and the load-failure dialog can go glass. Read
+-  // on page load + on every tab change via plain JS evaluation —
+-  // the JS bridge is untouched (no new channel, no handler change).
+-  bool _liquidGlass = false;
++  // The 26C33 web settings own the native bar's 0–100% tint.
++  // A bridge reports slider changes immediately; startup also reads it.
++  double _glassTint = 0;
++  bool _supportsRefraction = false;
+ 
+   // Shader quality tier for the tab bar's LiquidGlass: medium for
+   // every device (2026-12-18: flagship models no longer auto-upgrade
+@@ -356,22 +353,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+     );
+   }
+ 
+-  // Mirror the web Liquid Glass + native-map switches into the
+-  // shell in ONE JS evaluation (the toggles live in the web
+-  // settings page, the single source of truth — no
+-  // SharedPreferences, no new bridge channel). Called on page
+-  // load and on every tab change; the native tab bar / map
+-  // overlay then re-render. Both reads are unawaited and never
+-  // block the UI. Note: while the settings sheet itself is open,
+-  // the shell lags one navigation behind a toggle — the web UI
+-  // reacts instantly, the shell updates when the user leaves
+-  // Settings.
++  // Sync the current settings after the first render or a tab change.
++  // Activate the optional raster only if an upstream build supplies the
++  // anti-double-render hooks; 26C33 uses the bundled vector path instead.
+   Future<void> _syncSwitches() async {
+-    bool glass = false;
++    double glass = 0;
+     bool native = false;
+     try {
+       final v = await _web.runJavaScriptReturningResult(
+-        "JSON.stringify([localStorage.getItem('metro-liquid-glass') === '1',"
++        "JSON.stringify([window.metroApp?.glass?.tab ?? 0,"
++        " typeof window.metroApp?.nativeMapActive === 'function' &&"
+         " localStorage.getItem('metro-native-map') === '1'])",
+       );
+       var decoded = _decodeMessage(v.toString());
+@@ -379,14 +370,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+       // can arrive double-encoded; decode once more if so.
+       if (decoded is String) decoded = _decodeMessage(decoded);
+       if (decoded is List && decoded.length == 2) {
+-        glass = decoded[0] == true;
++        final pct = decoded[0];
++        if (pct is num && pct.isFinite) {
++          glass = (pct / 100).clamp(0.0, 1.0).toDouble();
++        }
+         native = decoded[1] == true;
+       }
+     } catch (_) {}
+     if (!mounted) return;
+-    if (glass != _liquidGlass || native != _nativeMapOn) {
++    if (glass != _glassTint || native != _nativeMapOn) {
+       setState(() {
+-        _liquidGlass = glass;
++        _glassTint = glass;
+         _nativeMapOn = native;
+       });
+     }
+@@ -421,13 +415,107 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+     );
+   }
+ 
++  Future<void> _detectGlassSupport() async {
++    try {
++      final info = await DeviceInfoPlugin().androidInfo;
++      if (mounted && info.version.sdkInt >= 31 && !info.isLowRamDevice) {
++        setState(() => _supportsRefraction = true);
++      }
++    } catch (_) {
++      // Use the static glass treatment on unknown hardware.
++    }
++  }
++
+   @override
+   void didChangePlatformBrightness() {
+     _pushSystemDark();
+   }
+ 
++  StreamSubscription<Position>? _speedStream;
++  int _speedGeneration = 0;
++  bool _speedRequested = false;
++  Timer? _speedSampleExpiry;
++
++  void _sendSpeed({double? value, String status = ''}) {
++    final sample = jsonEncode({'value': value, 'status': status});
++    unawaited(
++      _web.runJavaScript('window.metroApp?.androidSpeedSample($sample)')
++          .catchError((Object _) {}),
++    );
++  }
++
++  Future<void> _stopSpeedStream() async {
++    _speedGeneration++;
++    _speedSampleExpiry?.cancel();
++    _speedSampleExpiry = null;
++    final current = _speedStream;
++    _speedStream = null;
++    await current?.cancel();
++  }
++
++  Future<void> _startSpeedStream() async {
++    await _stopSpeedStream();
++    final generation = _speedGeneration;
++    if (!mounted || !_speedRequested) return;
++    try {
++      if (!await Geolocator.isLocationServiceEnabled()) {
++        if (generation == _speedGeneration) _sendSpeed(status: 'off');
++        return;
++      }
++      var permission = await Geolocator.checkPermission();
++      if (permission == LocationPermission.denied) {
++        permission = await Geolocator.requestPermission();
++      }
++      if (!mounted || generation != _speedGeneration || !_speedRequested) return;
++      if (permission != LocationPermission.whileInUse &&
++          permission != LocationPermission.always) {
++        _sendSpeed(status: 'denied');
++        return;
++      }
++      _speedStream = Geolocator.getPositionStream(
++        locationSettings: AndroidSettings(
++          forceLocationManager: true,
++          accuracy: LocationAccuracy.high,
++          intervalDuration: const Duration(seconds: 1),
++        ),
++      ).listen((position) {
++        if (!mounted || generation != _speedGeneration || !_speedRequested) return;
++        final age = DateTime.now().difference(position.timestamp).abs();
++        final speed = position.speed;
++        _speedSampleExpiry?.cancel();
++        if (age > const Duration(seconds: 8) || !speed.isFinite ||
++            speed < 0 || position.accuracy > 80) {
++          _sendSpeed(status: 'searching');
++          return;
++        }
++        _sendSpeed(value: speed * 3.6);
++        _speedSampleExpiry = Timer(const Duration(seconds: 8), () {
++          if (mounted && generation == _speedGeneration) _sendSpeed(status: 'searching');
++        });
++      }, onError: (Object _) {
++        if (generation == _speedGeneration) _sendSpeed(status: 'searching');
++      });
++    } catch (_) {
++      if (mounted && generation == _speedGeneration) _sendSpeed(status: 'searching');
++    }
++  }
++
++  @override
++  void didChangeAppLifecycleState(AppLifecycleState state) {
++    if (!_speedRequested) return;
++    if (state == AppLifecycleState.resumed) {
++      unawaited(_startSpeedStream());
++    } else if (state == AppLifecycleState.paused ||
++        state == AppLifecycleState.detached) {
++      unawaited(_stopSpeedStream());
++      _sendSpeed(status: 'paused');
++    }
++  }
++
+   @override
+   void dispose() {
++    _speedRequested = false;
++    unawaited(_stopSpeedStream());
+     WidgetsBinding.instance.removeObserver(this);
+     super.dispose();
+   }
+@@ -436,6 +524,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+   void initState() {
+     super.initState();
+     WidgetsBinding.instance.addObserver(this);
++    unawaited(_detectGlassSupport());
+     _web = WebViewController()
+       ..setJavaScriptMode(JavaScriptMode.unrestricted)
+       // The map's pinch zoom is handled inside the page (svg-pan-zoom).
+@@ -469,7 +558,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+         'tabChanged',
+         onMessageReceived: (message) {
+           final key = _decodeMessage(message.message);
+-          if (key is String && _tabs.any((t) => t.key == key)) {
++          if (key is String && (key == 'timetable' || _tabs.any((t) => t.key == key))) {
+             if (key != _tab) setState(() => _tab = key);
+             unawaited(_syncSwitches());
+           }
+@@ -546,6 +635,39 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+           unawaited(_openExternal(v));
+         },
+       )
++      ..addJavaScriptChannel(
++        'androidMapExport',
++        onMessageReceived: (message) {
++          unawaited(_saveMapFile(_decodeMessage(message.message)));
++        },
++      )
++      ..addJavaScriptChannel(
++        'androidSpeed',
++        onMessageReceived: (message) {
++          if (message.message == 'start') {
++            _speedRequested = true;
++            unawaited(_startSpeedStream());
++          } else if (message.message == 'stop') {
++            _speedRequested = false;
++            unawaited(_stopSpeedStream());
++          }
++        },
++      )
++      ..addJavaScriptChannel(
++        'androidTrip',
++        onMessageReceived: (message) {
++          unawaited(_updateTripNotification(_decodeMessage(message.message)));
++        },
++      )
++      ..addJavaScriptChannel(
++        'androidGlass',
++        onMessageReceived: (message) {
++          final value = _decodeMessage(message.message);
++          if (!mounted || value is! num || !value.isFinite) return;
++          final tint = value.clamp(0.0, 1.0).toDouble();
++          if (tint != _glassTint) setState(() => _glassTint = tint);
++        },
++      )
+       ..addJavaScriptChannel(
+         'requestLocation',
+         onMessageReceived: (message) {
+@@ -732,7 +854,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+     }
+     _tabDragDx = 0;
+     if (dir == 0 || !_loaded || _loadError != null) return;
+-    final i = _tabs.indexWhere((t) => t.key == _tab);
++    final active = _tab == 'timetable' ? 'stations' : _tab;
++    final i = _tabs.indexWhere((t) => t.key == active);
+     if (i < 0) return;
+     final j = (i + dir).clamp(0, _tabs.length - 1);
+     if (j != i) unawaited(_setTab(_tabs[j].key));
+@@ -845,9 +968,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+         return;
+       }
+       final pos = await Geolocator.getCurrentPosition(
+-        locationSettings: const LocationSettings(
++        locationSettings: AndroidSettings(
++          // System LocationManager works on phones without Play Services.
++          forceLocationManager: true,
+           accuracy: LocationAccuracy.high,
+-          timeLimit: Duration(seconds: 10),
++          timeLimit: const Duration(seconds: 20),
+         ),
+       );
+       unawaited(
+@@ -859,14 +984,73 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+             .catchError((Object _) {}),
+       );
+     } catch (_) {
+-      // No fix (no Play Services on some China-ROM Xiaomis, GPS
+-      // timeout, ...): report it through the page's own error path
++      // No system location fix: report it through the page's error path
+       // instead of leaving the nearby spinner running. The page
+       // falls back to its manual list.
+       error('无法获取位置，请检查定位服务与权限');
+     }
+   }
+ 
++  Future<void> _saveMapFile(Object? value) async {
++    if (value is! Map) return;
++    final png = value['pngBase64'];
++    final name = value['filename'];
++    try {
++      if (png is! String || name is! String) throw const FormatException();
++      final saved = await const MethodChannel('metro/map_file_export')
++          .invokeMethod<bool>('savePng', {'filename': name, 'png': png});
++      if (!mounted || saved != true) return;
++      ScaffoldMessenger.of(context).showSnackBar(
++        SnackBar(content: Text(_lang == 'en' ? 'Map saved' : '已保存线网图')),
++      );
++    } catch (_) {
++      if (!mounted) return;
++      ScaffoldMessenger.of(context).showSnackBar(
++        SnackBar(content: Text(_lang == 'en' ? 'Could not save map' : '线网图未能保存')),
++      );
++    }
++  }
++
++  static const _tripNotifications = MethodChannel('metro/trip_notification');
++  int _tripGeneration = 0;
++  bool _tripNotificationActive = false;
++
++  Future<void> _updateTripNotification(Object? value) async {
++    if (value is! Map) return;
++    final action = value['action'];
++    try {
++      if (action == 'end') {
++        _tripGeneration++;
++        _tripNotificationActive = false;
++        await _tripNotifications.invokeMethod<void>('cancel');
++        return;
++      }
++      if (action == 'start') {
++        final generation = ++_tripGeneration;
++        _tripNotificationActive = false;
++        var status = await Permission.notification.status;
++        if (status.isDenied) status = await Permission.notification.request();
++        if (generation != _tripGeneration || !mounted || !status.isGranted) {
++          return;
++        }
++        _tripNotificationActive = true;
++      } else if (action != 'update' || !_tripNotificationActive) {
++        return;
++      }
++      final to = value['to'];
++      if (to is! String || to.trim().isEmpty) return;
++      final label = value['nextLabel']?.toString() ?? '';
++      final next = value['nextStation']?.toString() ?? '';
++      await _tripNotifications.invokeMethod<bool>('show', {
++        'title': _lang == 'en' ? 'Trip to $to' : '前往 $to',
++        'text': [label, next].where((s) => s.isNotEmpty).join(' · '),
++        'appName': _lang == 'en' ? 'Subway Lite trip' : '轻地铁行程',
++      });
++    } catch (_) {
++      // Notification permissions or platform support cannot block a trip.
++    }
++  }
++
+   // Answer the page's launch-time permission query (queryLocPerm):
+   // report the current state without prompting, so the Settings
+   // 定位 row shows the right state. Called on launch; never
+@@ -1092,7 +1276,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+               Center(
+                 child: Container(
+                   margin: const EdgeInsets.symmetric(horizontal: 32),
+-                  child: _liquidGlass
++                  child: _glassTint > 0
+                       ? GlassSurface(
+                           borderRadius: GlassTokens.panelRadius,
+                           blurSigma: GlassTokens.panelBlur,
+@@ -1120,11 +1304,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+                   onHorizontalDragCancel: _onTabBarDragCancel,
+                   child: _GlassTabBar(
+                     tabs: _tabs,
+-                    current: _tab,
++                    current: _tab == 'timetable' ? 'stations' : _tab,
+                     langIndex: _langIndex,
+                     dark: dark,
+                     accent: _accent,
+-                    liquidGlass: _liquidGlass,
++                    glassTint: _glassTint,
++                    useRefraction: _supportsRefraction && _tab != 'map',
+                     quality: _glassQuality,
+                     onTap: _setTab,
+                   ),
+@@ -1146,13 +1331,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+ /// translucent tint, a bright top edge highlight and a soft drop
+ /// shadow.
+ ///
+-/// Two render paths, one switch: when the Liquid Glass switch in
+-/// Settings is OFF (default), the bar is the near-opaque 0.88 fill
+-/// from the 2026-11-22 load-reduction round (no filter, no shader).
+-/// When it is ON, the bar is wrapped in `liquid_glass_fx`'s
+-/// LiquidGlass, which adds real edge refraction — the custom
+-/// specular edge and the opaque fill are dropped, since the shader
+-/// draws the rim itself.
++/// Implements an adjustable refraction effect on eligible devices and
++/// a static translucent rim when the shader is unavailable or expensive.
+ class _GlassTabBar extends StatelessWidget {
+   const _GlassTabBar({
+     required this.tabs,
+@@ -1160,7 +1340,8 @@ class _GlassTabBar extends StatelessWidget {
+     required this.langIndex,
+     required this.dark,
+     required this.accent,
+-    required this.liquidGlass,
++    required this.glassTint,
++    required this.useRefraction,
+     required this.quality,
+     required this.onTap,
+   });
+@@ -1170,7 +1351,8 @@ class _GlassTabBar extends StatelessWidget {
+   final int langIndex;
+   final bool dark;
+   final Color accent;
+-  final bool liquidGlass;
++  final double glassTint;
++  final bool useRefraction;
+   final LiquidGlassQuality quality;
+   final void Function(String key) onTap;
+ 
+@@ -1193,7 +1375,10 @@ class _GlassTabBar extends StatelessWidget {
+           ),
+       ],
+     );
+-    if (liquidGlass) {
++    if (glassTint > 0 &&
++        useRefraction &&
++        !MediaQuery.disableAnimationsOf(context) &&
++        !MediaQuery.highContrastOf(context)) {
+       // Liquid glass ON: one shader surface in the whole shell
+       // (62px strip). The shader provides refraction + rim, so the
+       // custom specular edge and the 0.88 fill are not rendered.
+@@ -1214,6 +1399,7 @@ class _GlassTabBar extends StatelessWidget {
+             borderRadius: 32,
+             blurSigma: GlassTokens.barBlur,
+             tint: tint,
++            opacity: 0.28 + glassTint * 0.52,
+             liquid: true,
+             quality: quality,
+             child: SizedBox(height: 62, child: tabRow),
+@@ -1245,7 +1431,9 @@ class _GlassTabBar extends StatelessWidget {
+           child: Container(
+               height: 62,
+               decoration: BoxDecoration(
+-                color: tint.withValues(alpha: 0.88),
++                color: tint.withValues(
++                  alpha: glassTint > 0 ? 0.80 + glassTint * 0.16 : 0.88,
++                ),
+                 borderRadius: BorderRadius.circular(32),
+                 border: Border.all(
+                   color: Colors.white.withValues(alpha: dark ? 0.22 : 0.55),
+@@ -1319,7 +1507,10 @@ class _GlassTabItem extends StatelessWidget {
+         child: Column(
+           mainAxisAlignment: MainAxisAlignment.center,
+           children: [
+-            Image.memory(
++            if (spec.iconKey == 'notes')
++              Icon(Icons.article_outlined, size: 24, color: color)
++            else
++              Image.memory(
+               tabIconBytes[spec.iconKey]!,
+               width: 24,
+               height: 24,
+diff --git a/tests/android_web_smoke.py b/tests/android_web_smoke.py
+new file mode 100644
+index 0000000..b829759
+--- /dev/null
++++ b/tests/android_web_smoke.py
+@@ -0,0 +1,135 @@
++"""Exercise the packaged web core in Chromium with every remote request blocked.
++
++Requires Playwright and a local Chromium; run after tools/prepare_web.sh.
++This is not an Android WebView or a physical-device test.
++"""
++from functools import partial
++from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
++import os
++from pathlib import Path
++import threading
++
++from playwright.sync_api import sync_playwright
++
++root = Path(__file__).resolve().parents[1]
++assets = root / "assets" / "web"
++
++
++class QuietHandler(SimpleHTTPRequestHandler):
++    def log_message(self, *_):
++        pass
++
++
++with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=assets)) as server:
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    origin = assets.as_uri() if os.environ.get("ANDROID_FILE_ORIGIN") else f"http://127.0.0.1:{server.server_port}"
++    with sync_playwright() as p:
++        browser = p.chromium.launch(
++            executable_path=os.environ.get("CHROMIUM_PATH", "/usr/bin/chromium"),
++            args=["--no-sandbox"],
++        )
++        page = browser.new_page(viewport={"width": 430, "height": 932}, locale="zh-CN", is_mobile=True, has_touch=True)
++        page.add_init_script("""
++          window.androidGlass = {postMessage: v => { window.testGlass = +v }};
++          window.androidTrip = {postMessage: v => { window.testTrip = JSON.parse(v) }};
++        """)
++        page.route("**/*", lambda route: route.continue_()
++                   if route.request.url.startswith(origin + "/") else route.abort())
++        errors = []
++        page.on("pageerror", lambda exc: errors.append(str(exc)))
++        page.goto(origin + "/index.html", wait_until="domcontentloaded")
++        page.wait_for_function("window.metroApp && window.metroApp.stations.length > 0")
++        assert page.evaluate("metroApp.city") == "bj"
++        result = page.evaluate("""() => {
++          const app = window.metroApp;
++          app.departTime = '10:00';
++          const a = app.resolveStation('北京南站');
++          const b = app.resolveStation('国贸');
++          const plan = app.findRoutes(a.n, b.n);
++          return {routes: plan.length, time: plan[0].minutes,
++                  timetable: !!app.bjTimetable['北京南站']};
++        }""")
++        assert result["routes"] > 0 and result["time"] > 0 and result["timetable"], result
++        page.evaluate("""() => metroApp.tripPost('start',
++          {action:'start', to:'国贸', nextStation:'陶然亭', nextLabel:'下一站'})""")
++        assert page.evaluate("testTrip.action === 'start' && testTrip.to === '国贸'")
++        page.evaluate("metroApp.tripPost('end', {action:'end'})")
++        assert page.evaluate("testTrip.action === 'end'")
++
++        assert page.evaluate("""async () => {
++          const app = window.metroApp;
++          const svg = await app.loadCachedMap('sh');
++          return svg?.includes('<svg') && app.mapState.sh === 'ready';
++        }"""), "Shanghai SVG did not load from bundled assets"
++        assert page.evaluate("""async () => {
++          const app = window.metroApp;
++          const svg = await app.ensureMap('sz', true);
++          return svg?.includes('<svg') && app.mapState.sz === 'ready';
++        }"""), "Shenzhen SVG did not load from bundled assets"
++        page.evaluate("metroApp.setTab('notes')")
++        page.locator("#android-notes").wait_for(state="visible")
++        page.locator("#android-note-input").fill("西直门 → 东直门 → 国贸")
++        page.get_by_role("button", name="搜索行程", exact=True).click()
++        assert page.evaluate("metroApp.androidNotePlan?.legs.length") == 2
++        assert page.evaluate("metroApp.departTime") == "10:00"
++        page.get_by_role("button", name="保存", exact=True).click()
++        assert page.evaluate("JSON.parse(localStorage.getItem('metro-android-notes'))[0].stations.length") == 3
++        page.evaluate("metroApp.setTab('stations')")
++        page.locator(".android-timetable-entry").click()
++
++        page.locator("#timetablePanel").wait_for(state="visible")
++        page.evaluate("metroApp.pickTtLine('2')")
++        page.get_by_role("button", name="通长", exact=True).click()
++        page.locator(".android-line-diagram").get_by_role("button", name="西直门", exact=True).click()
++        page.get_by_text("全天时刻表", exact=True).click()
++        page.wait_for_function("metroApp.androidFullTT?.['西直门']?.['2']?.['内环']?.w?.length > 150")
++        page.evaluate("""() => {
++          metroApp.setTab('more');
++          metroApp.openSubPage('showTrainSub');
++          metroApp.loadTrains();
++          metroApp.trainQuery = 'BDK07';
++        }""")
++        bdk07 = page.locator('.more-train-img[src="TrainIconC30_bdk07.png"]')
++        assert page.evaluate("metroApp.trainResults().flatMap(g => g.trains).some(t => t.img === 'TrainIconC30_bdk07.png')")
++        bdk07.wait_for(state="attached", timeout=5000)
++        assert bdk07.evaluate("""async img => {
++          // Lazy images need an eager decode check in this headless fixture:
++          // the simulated viewport may still be inside another sheet.
++          img.loading = 'eager';
++          await img.decode();
++          return img.naturalWidth > 0;
++        }""")
++
++        page.evaluate("metroApp.setTab('map')")
++        page.locator('#android-geo-toggle').click()
++        assert page.evaluate("metroApp.androidGeo.stations.length > 300 && metroApp.androidGeo.lines.length > 15")
++        assert page.locator('#android-geo-map svg path').count() > 15
++        page.get_by_role('button', name='Zoom in').click()
++        assert page.evaluate("metroApp.androidGeoZoom") == 1.5
++        page.evaluate("""() => {
++          window.androidSpeed = {postMessage: value => window.speedAction = value};
++          metroApp.setTab('more');
++          metroApp.androidOpenSpeed();
++        }""")
++        assert page.evaluate("speedAction") == "start"
++        page.evaluate("metroApp.androidSpeedSample({value: 32.4})")
++        assert "32.4" in page.locator('#android-speedometer output').inner_text()
++        page.evaluate("metroApp.setTab('stations')")
++        assert page.evaluate("speedAction") == "stop"
++        page.evaluate("""() => {
++          window.androidMapExport = {postMessage: value => window.mapExportPayload = JSON.parse(value)};
++          metroApp.exportMapFile('bj', 'line', 'beijing-test.png');
++        }""")
++        page.wait_for_function("window.mapExportPayload?.pngBase64?.startsWith('iVBOR')")
++        page.evaluate("metroApp.setGlassMaster(65)")
++        page.wait_for_function("testGlass === 0.65 && document.documentElement.classList.contains('android-glass')")
++        assert page.evaluate("JSON.parse(localStorage.getItem('metro-glass')).tab") == 65
++        page.reload(wait_until="domcontentloaded")
++        page.wait_for_function("window.metroApp && testGlass === 0.65")
++        assert page.evaluate("metroApp.androidNoteEntries.length") == 1
++        page.evaluate("metroApp.setGlassMaster(0)")
++        page.wait_for_function("testGlass === 0 && !document.documentElement.classList.contains('android-glass')")
++        assert not errors, errors
++        print("Offline Android web core: route, timetable, Shanghai/Shenzhen SVG, multi-stop notes, line diagram, Beijing full-day timetable, BDK07 artwork, and persistent glass control passed")
++        browser.close()
++    server.shutdown()
+diff --git a/tools/MapFileExport.kt b/tools/MapFileExport.kt
+new file mode 100644
+index 0000000..bf4fa79
+--- /dev/null
++++ b/tools/MapFileExport.kt
+@@ -0,0 +1,78 @@
++package com.andytransport.metro
++
++import android.app.Activity
++import android.content.ActivityNotFoundException
++import android.content.Intent
++import android.util.Base64
++import io.flutter.plugin.common.BinaryMessenger
++import io.flutter.plugin.common.MethodChannel
++
++/** Lets Android's file picker choose the save destination. No storage permissions. */
++internal class MapFileExport(private val activity: Activity) {
++    private val requestCode = 26034
++    private var pending: Pair<ByteArray, MethodChannel.Result>? = null
++
++    fun register(messenger: BinaryMessenger) {
++        MethodChannel(messenger, "metro/map_file_export").setMethodCallHandler { call, result ->
++            if (call.method != "savePng") {
++                result.notImplemented()
++                return@setMethodCallHandler
++            }
++            if (pending != null) {
++                result.error("busy", "A map save is already pending", null)
++                return@setMethodCallHandler
++            }
++            val encoded = call.argument<String>("png")
++            val filename = call.argument<String>("filename")
++                ?.replace(Regex("[/\\\\\u0000-\u001F]"), "_")
++                ?.take(96)?.removeSuffix(".png") ?: "metro-map"
++            if (encoded.isNullOrBlank() || encoded.length > 24_000_000) {
++                result.error("size", "Missing map or image too large", null)
++                return@setMethodCallHandler
++            }
++            val png = try {
++                Base64.decode(encoded, Base64.DEFAULT)
++            } catch (_: IllegalArgumentException) {
++                byteArrayOf()
++            }
++            val magic = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 13, 10, 26, 10)
++            if (png.size < magic.size || !png.copyOfRange(0, magic.size).contentEquals(magic)) {
++                result.error("format", "Not a PNG file", null)
++                return@setMethodCallHandler
++            }
++            pending = Pair(png, result)
++            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
++                .addCategory(Intent.CATEGORY_OPENABLE).setType("image/png")
++                .putExtra(Intent.EXTRA_TITLE, filename.ifBlank { "metro-map" } + ".png")
++            try {
++                @Suppress("DEPRECATION")
++                activity.startActivityForResult(intent, requestCode)
++            } catch (_: ActivityNotFoundException) {
++                pending = null
++                result.error("unavailable", "System file picker unavailable", null)
++            }
++        }
++    }
++
++    fun onActivityResult(code: Int, status: Int, data: Intent?): Boolean {
++        if (code != requestCode) return false
++        val (png, result) = pending ?: return true
++        pending = null
++        val uri = data?.data
++        if (status != Activity.RESULT_OK || uri == null) {
++            result.success(false)
++            return true
++        }
++        Thread {
++            val saved = try {
++                activity.contentResolver.openOutputStream(uri, "w")?.use { it.write(png) } != null
++            } catch (_: Exception) {
++                false
++            }
++            activity.runOnUiThread {
++                if (saved) result.success(true) else result.error("write", "Could not save map", null)
++            }
++        }.start()
++        return true
++    }
++}
+diff --git a/tools/TripNotification.kt b/tools/TripNotification.kt
+new file mode 100644
+index 0000000..c5ee838
+--- /dev/null
++++ b/tools/TripNotification.kt
+@@ -0,0 +1,76 @@
++package com.andytransport.metro
++
++import android.Manifest
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.os.Build
++import io.flutter.plugin.common.BinaryMessenger
++import io.flutter.plugin.common.MethodChannel
++
++/** Local notification only; never starts a service or sends trip data. */
++internal class TripNotification(private val context: Context) {
++    private val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++    private val channelId = "metro_active_trip"
++    private val notificationId = 26033
++
++    fun register(messenger: BinaryMessenger) {
++        MethodChannel(messenger, "metro/trip_notification").setMethodCallHandler { call, result ->
++            when (call.method) {
++                "cancel" -> {
++                    manager.cancel(notificationId)
++                    result.success(null)
++                }
++                "show" -> {
++                    val title = call.argument<String>("title")
++                    val text = call.argument<String>("text")
++                    val appName = call.argument<String>("appName")
++                    if (title.isNullOrBlank() || text == null || appName.isNullOrBlank()) {
++                        result.error("bad_trip", "Missing notification text", null)
++                    } else {
++                        result.success(show(title.take(120), text.take(160), appName.take(32)))
++                    }
++                }
++                else -> result.notImplemented()
++            }
++        }
++    }
++
++    @Suppress("DEPRECATION")
++    private fun builder(): Notification.Builder =
++        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, channelId)
++        else Notification.Builder(context).setPriority(Notification.PRIORITY_LOW)
++
++    private fun show(title: String, text: String, appName: String): Boolean {
++        if (Build.VERSION.SDK_INT >= 33 &&
++            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
++        ) return false
++        if (!manager.areNotificationsEnabled()) return false
++        if (Build.VERSION.SDK_INT >= 26) {
++            manager.createNotificationChannel(NotificationChannel(channelId, appName, NotificationManager.IMPORTANCE_LOW))
++        }
++        val icon = android.R.drawable.ic_menu_directions
++        val openApp = PendingIntent.getActivity(
++            context, 0, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++        )
++        val publicContent = builder()
++            .setSmallIcon(icon).setContentTitle(appName).build()
++        val notification = builder()
++            .setSmallIcon(icon).setContentTitle(title).setContentText(text)
++            .setContentIntent(openApp).setOngoing(true).setOnlyAlertOnce(true)
++            .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(publicContent)
++            .apply { if (Build.VERSION.SDK_INT >= 26) setTimeoutAfter(15 * 60 * 1000L) }
++            .build()
++        return try {
++            manager.notify(notificationId, notification)
++            true
++        } catch (_: SecurityException) {
++            false
++        }
++    }
++}
+diff --git a/tools/android_geo.html b/tools/android_geo.html
+new file mode 100644
+index 0000000..e5f131c
+--- /dev/null
++++ b/tools/android_geo.html
+@@ -0,0 +1,34 @@
++<button v-if="tab === 'map'" id="android-geo-toggle" class="glass" type="button"
++  :aria-pressed="androidGeo && androidGeo.city === city ? 'true' : 'false'" @click="androidToggleGeo">
++  {{ androidGeo && androidGeo.city === city ? (lang === 'en' ? 'Schematic' : '线网图') : (lang === 'en' ? 'Station map' : '站点地图') }}
++</button>
++<button v-if="tab === 'map' && (!androidGeo || androidGeo.city !== city)" id="android-map-export"
++  class="glass" type="button" @click="androidExportCurrentMap">
++  {{ lang === 'en' ? 'Save PNG' : '保存线网图' }}
++</button>
++<div v-if="tab === 'map' && androidGeoMessage" id="android-geo-message" role="status">{{ androidGeoMessage }}</div>
++<section v-if="tab === 'map' && androidGeo && androidGeo.city === city" id="android-geo-map">
++  <div class="android-geo-head">
++    <div>{{ cityName }} · {{ lang === 'en' ? 'Offline station coordinates' : '离线站点坐标图' }}</div>
++    <div class="android-geo-zoom">
++      <button type="button" aria-label="Zoom out" @click="androidGeoZoom = Math.max(1, androidGeoZoom - .5)">−</button>
++      <button type="button" aria-label="Reset zoom" @click="androidGeoZoom = 1">{{ Math.round(androidGeoZoom * 100) }}%</button>
++      <button type="button" aria-label="Zoom in" @click="androidGeoZoom = Math.min(4, androidGeoZoom + .5)">+</button>
++    </div>
++  </div>
++  <div class="android-geo-scroll" tabindex="0">
++    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" role="group"
++      :style="{ width: androidGeoZoom * 100 + '%', height: androidGeoZoom * 100 + '%' }">
++      <path v-for="segment in androidGeo.lines" :key="segment.key" :d="segment.d"
++        :stroke="segment.color" fill="none" stroke-width="2.25" stroke-linecap="round"
++        stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
++      <path v-if="androidGeo.route" :d="androidGeo.route" fill="none" class="android-geo-route"
++        stroke-width="3.5" vector-effect="non-scaling-stroke"/>
++      <circle v-for="station in androidGeo.stations" :key="station.name" :cx="station.x" :cy="station.y" :r="androidGeoSelected === station.name ? 8 : 4"
++        tabindex="0" role="button" :aria-label="stNameStr(station.name)"
++        :class="{selected: androidGeoSelected === station.name}"
++        @click="androidGeoSelected = station.name" @keydown.enter.prevent="androidGeoSelected = station.name"/>
++    </svg>
++  </div>
++  <p v-if="androidGeoSelected" class="android-geo-station">{{ stNameStr(androidGeoSelected) }}</p>
++</section>
+diff --git a/tools/android_geo_methods.js b/tools/android_geo_methods.js
+new file mode 100644
+index 0000000..f45431e
+--- /dev/null
++++ b/tools/android_geo_methods.js
+@@ -0,0 +1,58 @@
++androidToggleGeo() {
++  if (this.androidGeo && this.androidGeo.city === this.city) {
++    this.androidGeo = null;
++    return;
++  }
++  this.androidGeoMessage = '';
++  this.androidGeoSelected = '';
++  this.androidGeoZoom = 1;
++  // Only operating-network coordinates, never invent positions for gaps.
++  const coord = this.latLngFor(this.city) || {};
++  const network = this.routes && this.routes.lines || {};
++  const names = new Set(Object.values(network).flatMap(line => line.stations || []));
++  const geo = Array.from(names, name => [name, coord[name]])
++    .filter(([, p]) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
++  if (geo.length < 2) {
++    this.androidGeoMessage = this.lang === 'en' ? 'No offline station coordinates' : '这座城市还没有离线站点坐标';
++    return;
++  }
++  const lat = geo.map(([, p]) => p[0]);
++  const lon = geo.map(([, p]) => p[1]);
++  const minLat = Math.min(...lat), maxLat = Math.max(...lat);
++  const minLon = Math.min(...lon), maxLon = Math.max(...lon);
++  const lonScale = Math.cos((minLat + maxLat) * Math.PI / 360);
++  const scale = 920 / Math.max((maxLon - minLon) * lonScale, maxLat - minLat, .0001);
++  const centreX = (minLon + maxLon) / 2, centreY = (minLat + maxLat) / 2;
++  const stations = geo.map(([name, p]) => ({
++    name, x: 500 + (p[1] - centreX) * lonScale * scale,
++    y: 500 - (p[0] - centreY) * scale,
++  }));
++  const lookup = new Map(stations.map(p => [p.name, p]));
++  const path = (list, loop) => {
++    let d = '', have = false;
++    const seq = loop && list.length > 1 && list[0] !== list[list.length - 1]
++      ? list.concat(list[0]) : list;
++    for (const key of seq) {
++      const p = lookup.get(key);
++      if (!p) { have = false; continue; }
++      d += (have ? 'L' : 'M') + p.x.toFixed(2) + ',' + p.y.toFixed(2);
++      have = true;
++    }
++    return d;
++  };
++  const lines = Object.entries(network).map(([key, line]) => ({
++    key, color: /^#?[0-9a-f]{6}$/i.test(line.color) ? '#' + line.color.replace('#', '') : '#707781',
++    d: path(line.stations || [], line.loop),
++  })).filter(x => x.d.indexOf('L') >= 0);
++  const active = this._tripRoute || this._selectedRoute;
++  this.androidGeo = {city: this.city, lines, stations, route: active && active.stations
++    ? path(active.stations, false) : ''};
++},
++
++androidExportCurrentMap() {
++  if (this._androidExporting) return;
++  this._androidExporting = true;
++  const kind = this.city === 'bj' ? this.bjMapType : 'line';
++  const name = this.cityName + (kind === 'track' ? '-配线图' : (kind === 'plan' ? '-建设图' : '-线网图')) + '.png';
++  this.exportMapFile(this.city, kind, name).finally(() => this._androidExporting = false);
++},
+diff --git a/tools/android_notes.html b/tools/android_notes.html
+new file mode 100644
+index 0000000..bb4564d
+--- /dev/null
++++ b/tools/android_notes.html
+@@ -0,0 +1,29 @@
++<section id="android-notes" v-show="tab === 'notes'" aria-labelledby="android-notes-title">
++  <h2 id="android-notes-title">{{ t('tab.notes') }}</h2>
++  <p>{{ cityName }}</p>
++  <label for="android-note-input">{{ t('notes.new') }}</label>
++  <textarea id="android-note-input" v-model="androidNoteText" rows="3" maxlength="240"
++    :placeholder="city === 'bj' ? '西直门 → 东直门 → 国贸' : t('notes.from') + ' → ' + t('notes.via') + ' → ' + t('notes.to')"></textarea>
++  <div class="android-notes-actions">
++    <button type="button" @click="androidPlanNote">{{ t('notes.searchTrip') }}</button>
++    <button type="button" @click="androidSaveNote">{{ t('notes.save') }}</button>
++  </div>
++  <p v-if="androidNoteError" role="alert">{{ androidNoteError }}</p>
++  <template v-if="androidNotePlan && androidNotePlan.city === city && androidNotePlan.text === androidNoteText">
++    <ol>
++      <li v-for="(leg, i) in androidNotePlan.legs" :key="i">
++        <b>{{ stNameStr(leg.from) }} → {{ stNameStr(leg.to) }}</b>
++        <div>{{ leg.lines }} · {{ routeMinutesText(leg.route) }}</div>
++        <div>{{ routeTimeText(leg.route) }}</div>
++      </li>
++    </ol>
++    <strong>{{ t('notes.total') }} · {{ androidNotePlan.minutes }} {{ lang === 'en' ? 'min' : '分钟' }}</strong>
++    <button type="button" @click="androidShowNoteMap">{{ t('tab.map') }}</button>
++  </template>
++  <h3>{{ t('notes.saved') }}</h3>
++  <p v-if="!androidNoteEntries.some(x => x.city === city)">{{ t('notes.emptySaved') }}</p>
++  <div class="android-note-entry" v-for="(entry, i) in androidNoteEntries" :key="i" v-show="entry.city === city">
++    <button type="button" @click="androidNoteText = entry.stations.join(' → '); androidPlanNote()">{{ entry.stations.join(' → ') }}</button>
++    <button type="button" @click="androidRemoveNote(i)">{{ t('notes.delete') }}</button>
++  </div>
++</section>
+diff --git a/tools/android_notes_methods.js b/tools/android_notes_methods.js
+new file mode 100644
+index 0000000..1bb6b3c
+--- /dev/null
++++ b/tools/android_notes_methods.js
+@@ -0,0 +1,79 @@
++androidNoteStations() {
++  const parts = this.androidNoteText.split(/[→、，,\n]+/).map(s => s.trim()).filter(Boolean);
++  if (parts.length < 2 || parts.length > 10) {
++    return {error: parts.length < 2 ? this.t('notes.errIncomplete') : (this.lang === 'en' ? 'At most 10 stations' : '最多输入 10 个车站')};
++  }
++  const names = [];
++  for (const part of parts) {
++    const match = this.resolveStation(part);
++    if (!match) return {error: this.t('notes.errInvalidStation', {name: part})};
++    if (names.at(-1) === match.n) return {error: this.t('notes.errSame')};
++    names.push(match.n);
++  }
++  return {names};
++},
++androidPersistNotes(entries) {
++  try {
++    localStorage.setItem('metro-android-notes', JSON.stringify(entries));
++    this.androidNoteEntries = entries;
++    this.androidNoteError = '';
++  } catch (error) {
++    this.androidNoteError = this.lang === 'en' ? 'Could not save on this device' : '无法保存到本机';
++  }
++},
++androidSaveNote() {
++  const parsed = this.androidNoteStations();
++  if (!parsed.names) { this.androidNoteError = parsed.error; return; }
++  const entry = {city: this.city, stations: parsed.names};
++  const others = this.androidNoteEntries.filter(x =>
++    x.city !== entry.city || JSON.stringify(x.stations) !== JSON.stringify(entry.stations));
++  this.androidPersistNotes([entry, ...others].slice(0, 80));
++},
++androidRemoveNote(i) {
++  this.androidPersistNotes(this.androidNoteEntries.filter((_, n) => n !== i));
++},
++androidPlanNote() {
++  this.androidNotePlan = null;
++  this.androidNoteError = '';
++  const parsed = this.androidNoteStations();
++  if (!parsed.names) { this.androidNoteError = parsed.error; return; }
++  const names = parsed.names;
++  const legs = [];
++  const saved = [this.departTime, this.fromLine, this.toLine];
++  let minutes = 0;
++  try {
++    // Reuse the shared route engine and its operating-hours ranking.
++    // Notes are independent of pins in the Ride tab.
++    this.fromLine = this.toLine = null;
++    for (let i = 1; i < names.length; i++) {
++      const from = names[i - 1], to = names[i];
++      const route = this.findRoutes(from, to)[0];
++      const state = route && this.routeServiceInfo(route);
++      if (!route || (state && state.rank === 3)) {
++        this.androidNoteError = this.t('notes.errNoRoute', {a: from, b: to});
++        return;
++      }
++      minutes += state ? state.effMinutes : route.minutes;
++      this.departTime = this.routeTimeText(route).split('→').pop().trim();
++      legs.push({from, to, route, lines: route.segments.filter(s => !s.virtual)
++        .map(s => this.lineName(s.name, s.line)).join(' → ')});
++    }
++  } finally {
++    [this.departTime, this.fromLine, this.toLine] = saved;
++  }
++  this.androidNotePlan = {text: this.androidNoteText, city: this.city, legs, minutes};
++},
++androidShowNoteMap() {
++  const plan = this.androidNotePlan;
++  if (!plan || plan.city !== this.city || plan.text !== this.androidNoteText) return;
++  const legs = plan.legs;
++  const first = legs[0].route;
++  const route = {
++    ...first, minutes: plan.minutes,
++    stations: legs.flatMap((leg, i) => leg.route.stations.slice(i ? 1 : 0)),
++    segments: legs.flatMap(leg => leg.route.segments),
++    fare: null,
++  };
++  this.setSelectedRoute(route);
++  this.setTab('map');
++},
+diff --git a/tools/android_overlay.py b/tools/android_overlay.py
+new file mode 100644
+index 0000000..69459dd
+--- /dev/null
++++ b/tools/android_overlay.py
+@@ -0,0 +1,365 @@
++#!/usr/bin/env python3
++"""Add Android-specific behavior to the generated 26C33 web bundle."""
++import json
++from pathlib import Path
++import re
++import sys
++
++source, assets = map(Path, sys.argv[1:3])
++source_commit = sys.argv[3]
++index = assets / "index.html"
++html = index.read_text(encoding="utf-8")
++
++
++def checked_replace(old, new):
++    global html
++    count = html.count(old)
++    if count != 1:
++        raise ValueError(f"Android overlay needs one match, found {count}: {old[:70]!r}")
++    html = html.replace(old, new, 1)
++
++
++# Serve the exact bundled SVG lazily. Don't start a download to a
++# foreign host for a map already shipped with the APK.
++local_maps = {}
++vector_dir = assets / "citymaps"
++vector_dir.mkdir(exist_ok=True)
++for stale in vector_dir.glob("*.svg"):
++    stale.unlink()
++(assets / "bj-full.json").unlink(missing_ok=True)
++for svg in sorted(source.glob("*/map.svg")):
++    if not re.fullmatch(r"[a-z0-9-]+", svg.parent.name):
++        continue
++    if svg.stat().st_size < 100 or b"<svg" not in svg.read_bytes()[:4096]:
++        raise ValueError(f"Not an SVG: {svg}")
++    name = f"{svg.parent.name}.js"
++    local_maps[svg.parent.name] = f"citymaps/{name}"
++    # External bundled script rather than fetch(file://...), which an
++    # Android WebView can reject without weakening its file-origin policy.
++    key = json.dumps(local_maps[svg.parent.name])
++    payload = json.dumps(svg.read_text(encoding="utf-8"))
++    (vector_dir / name).write_text(
++        f"window._metroAndroidAsset({key}, {payload});\n", encoding="utf-8")
++if not {"shanghai", "shenzhen", "shenyang", "qingdao"} <= local_maps.keys():
++    raise ValueError("Missing required offline line maps")
++full_tt = json.loads((source / "timetable" / "bj-full.json").read_text(encoding="utf-8"))
++(assets / "bj-full-android.js").write_text(
++    'window._metroAndroidAsset("bj-full-android.js", ' +
++    json.dumps(full_tt, separators=(",", ":")) + ");\n", encoding="utf-8")
++(assets / "android-build.json").write_text(json.dumps(
++    {"iosCommit": source_commit, "bundledLineMaps": len(local_maps)},
++    sort_keys=True) + "\n", encoding="utf-8")
++
++boot = r"""
++<style>
++html.android-glass #brandChip, html.android-glass #searchPill {
++  --android-glass-bg: rgba(255,255,255,.90);
++  background-color: var(--android-glass-bg);
++  border: 1px solid rgba(255,255,255,.55);
++  box-shadow: 0 2px 10px rgba(0,0,0,.15), inset 0 1px rgba(255,255,255,.24);
++  -webkit-backdrop-filter: none;
++  backdrop-filter: none;
++}
++html.dark.android-glass #brandChip, html.dark.android-glass #searchPill {
++  --android-glass-bg: rgba(33,33,37,.92);
++  border-color: rgba(255,255,255,.22);
++}
++@supports (backdrop-filter: blur(6px)) {
++  @media (prefers-reduced-motion: no-preference) {
++    html.android-glass #brandChip, html.android-glass #searchPill {
++      --android-glass-bg: rgba(255,255,255,var(--android-glass-alpha,.78));
++      backdrop-filter: blur(8px) saturate(1.12);
++    }
++    html.dark.android-glass #brandChip, html.dark.android-glass #searchPill {
++      --android-glass-bg: rgba(33,33,37,var(--android-glass-alpha,.78));
++    }
++  }
++}
++</style>
++<script>
++(function () {
++  const maps = BUNDLED_MAPS;
++  const allowedAssets = new Set(Object.values(maps).concat('bj-full-android.js'));
++  const pendingAssets = new Map();
++  window._metroAndroidAsset = function (key, data) {
++    const pending = pendingAssets.get(key);
++    if (pending) pending.finish(data);
++  };
++  window._metroAndroidReadAsset = function (path) {
++    if (!allowedAssets.has(path)) return Promise.resolve(null);
++    if (pendingAssets.has(path)) return pendingAssets.get(path).promise;
++    const tag = document.createElement('script');
++    tag.src = path;
++    let ttl;
++    let resolve;
++    const promise = new Promise(done => { resolve = done; });
++    const finish = function (data) {
++      clearTimeout(ttl);
++      tag.remove();
++      pendingAssets.delete(path);
++      resolve(data);
++    };
++    tag.onerror = () => finish(null);
++    tag.onload = () => { if (pendingAssets.has(path)) finish(null); };
++    pendingAssets.set(path, {promise: promise, finish: finish});
++    ttl = setTimeout(() => finish(null), 12000);
++    document.head.appendChild(tag);
++    return promise;
++  };
++  window._metroAndroidMapPath = function (url) {
++    const match = /\/web\/([a-z0-9-]+)\/map\.svg$/.exec(url || '');
++    return match && Object.prototype.hasOwnProperty.call(maps, match[1])
++      ? maps[match[1]] : '';
++  };
++  window.webkit.messageHandlers.glassSettings = {postMessage: function (data) {
++    const tint = Math.max(0, Math.min(1, Number(data && data.tab) || 0));
++    document.documentElement.classList.toggle('android-glass', tint > 0);
++    document.documentElement.style.setProperty('--android-glass-alpha', String(0.62 + tint * 0.28));
++    const channel = window.androidGlass;
++    if (channel && typeof channel.postMessage === 'function') {
++      channel.postMessage(JSON.stringify(tint));
++    }
++  }};
++})();
++</script>
++""".replace("BUNDLED_MAPS", json.dumps(local_maps, sort_keys=True))
++# The first script defines window.webkit and its handlers.
++ix = html.index("</script>", html.index("window._metroAndroidShim")) + len("</script>")
++html = html[:ix] + boot + html[ix:]
++
++# Reuse upstream SVG sanitising/recolouring and keep the existing remote
++# fallback only if an actual bundled read fails. The vector copy has no
++# write dependency on IndexedDB, and uses no network host.
++anchor = "loadCachedMap(c) {"
++checked_replace(anchor, """androidBundledMap(c) {
++            var self = this;
++            var field = this.mapFieldFor(c);
++            var path = window._metroAndroidMapPath(this.mapUrlFor(c));
++            if (!path) return Promise.resolve(null);
++            if (field && this[field] && metroSvgValid(this[field])) return Promise.resolve(this[field]);
++            if (!this._androidLocalMaps) this._androidLocalMaps = {};
++            if (this._androidLocalMaps[c]) return this._androidLocalMaps[c];
++            this._androidLocalMaps[c] = window._metroAndroidReadAsset(path).then(function(raw) {
++              if (typeof raw !== 'string') return null;
++              var svg = raw.slice(raw.indexOf('<svg'));
++              if (!metroSvgValid(svg)) return null;
++              svg = metroStripMapWatermark(metroFixDeferredParen(svg));
++              if (!self._mapMem) self._mapMem = {};
++              self._mapMem[c] = svg;
++              if (field) self[field] = svg;
++              self.mapState[c] = 'ready';
++              self.reportMapState();
++              return svg;
++            }).catch(function() { return null; }).finally(function() {
++              delete self._androidLocalMaps[c];
++            });
++            return this._androidLocalMaps[c];
++          },
++          loadCachedMap(c) {
++            var that = this;
++            return this.androidBundledMap(c).then(function(svg) {
++              return svg || that.androidOriginalCachedMap(c);
++            });
++          },
++          androidOriginalCachedMap(c) {""")
++checked_replace("ensureMap(c, forceDownload) {", """ensureMap(c, forceDownload) {
++            var that = this;
++            return this.androidBundledMap(c).then(function(svg) {
++              return svg || that.androidOriginalEnsureMap(c, forceDownload);
++            });
++          },
++          androidOriginalEnsureMap(c, forceDownload) {""")
++
++# Mirror the native iOS tab placement; timetable remains a first-class
++# query in Search rather than occupying the Notes tab.
++here = Path(__file__).resolve().parent
++notes_html = (here / "android_notes.html").read_text(encoding="utf-8")
++notes_methods = (here / "android_notes_methods.js").read_text(encoding="utf-8")
++geo_html = (here / "android_geo.html").read_text(encoding="utf-8")
++geo_methods = (here / "android_geo_methods.js").read_text(encoding="utf-8")
++speed_html = (here / "android_speed.html").read_text(encoding="utf-8")
++checked_replace('<div id="moreSheet" class="glass"', speed_html +
++    '<div id="moreSheet" class="glass"')
++checked_replace("""<div class="more-row" @click="openSubPage('showTrainSub'); loadTrains()">""",
++    """<button type="button" class="more-row android-speed-entry" @click="androidOpenSpeed">
++       <span>{{ lang === 'en' ? 'Speedometer' : '速度计' }}</span><span class="more-chev">›</span>
++       </button><div class="more-row" @click="openSubPage('showTrainSub'); loadTrains()">""")
++
++checked_replace('<div id="searchPill" class="glass"', geo_html +
++    '<div id="searchPill" class="glass"')
++
++checked_replace('<div id="stationPanel" v-show="showStations">', notes_html +
++    '<div id="stationPanel" v-show="showStations">')
++checked_replace('<div class="sp-pick" v-if="pickFor">', """<button v-if="!pickFor" type="button"
++  class="android-timetable-entry" @click="setTab('timetable')">{{ t('tab.timetable') }}</button>
++  <div class="sp-pick" v-if="pickFor">""")
++old_tab = """<div class="tab" :class="{ active: tab==='timetable' }" @click="setTab('timetable')">"""
++checked_replace(old_tab, """<div class="tab" :class="{ active: tab==='notes' }" @click="setTab('notes')">""")
++checked_replace("<span>{{ t('tab.timetable') }}</span>", "<span>{{ t('tab.notes') }}</span>")
++checked_replace("setTab(t) {", notes_methods + geo_methods + r"""
++          androidLoadFullTimetable() {
++            if (this.androidFullTT !== null || this._androidFullTTLoading) return;
++            this._androidFullTTLoading = true;
++            window._metroAndroidReadAsset('bj-full-android.js')
++              .then(data => this.androidFullTT = data || {})
++              .catch(() => this.androidFullTT = {})
++              .finally(() => this._androidFullTTLoading = false);
++          },
++          androidTTFormat(minute) {
++            const pad = n => String(n).padStart(2, '0');
++            return pad(Math.floor(minute / 60) % 24) + ':' + pad(minute % 60);
++          },
++          androidOpenSpeed() {
++            this.androidSpeedOpen = true;
++            this.androidSpeedValue = null;
++            this.androidSpeedStatus = this.lang === 'en' ? 'Waiting for location…' : '正在等定位信号…';
++            const handler = window.androidSpeed;
++            if (handler) handler.postMessage('start');
++          },
++          androidCloseSpeed() {
++            this.androidSpeedOpen = false;
++            this.androidSpeedValue = null;
++            const handler = window.androidSpeed;
++            if (handler) handler.postMessage('stop');
++          },
++          androidSpeedSample(sample) {
++            if (!this.androidSpeedOpen || !sample) return;
++            this.androidSpeedValue = Number.isFinite(sample.value) ? sample.value : null;
++            const en = this.lang === 'en';
++            const strings = en ? {searching:'Waiting for a usable GPS reading', off:'Location is turned off',
++              denied:'Location permission is needed', paused:'Paused in the background'} :
++              {searching:'正在等可用的定位速度', off:'请开启系统定位', denied:'需要定位权限', paused:'退到后台时已暂停'};
++            this.androidSpeedStatus = strings[sample.status] || '';
++          },
++          setTab(t) {
++            if (t !== 'more' && this.androidSpeedOpen) this.androidCloseSpeed();""")
++detail_anchor = '<div class="rsv-sec" v-if="reservedForStation(ttStation).length">'
++checked_replace(detail_anchor, (here / "android_timetable.html").read_text(encoding="utf-8") + detail_anchor)
++line_anchor = '<div class="tt-station" v-for="st in ttLineStationFiltered"'
++checked_replace(line_anchor, '''<button class="android-diagram-toggle" type="button"
++  :aria-pressed="androidLineDiagram ? 'true' : 'false'"
++  @click="androidLineDiagram = !androidLineDiagram">
++  {{ androidLineDiagram ? (lang === 'en' ? 'List' : '列表') : (lang === 'en' ? 'Line diagram' : '通长') }}
++</button>
++<ol v-if="androidLineDiagram" class="android-line-diagram"
++  :style="{ '--android-line-color': '#' + ttLineInfo.color }">
++  <li v-for="st in ttLineStationFiltered" :key="st.n" :class="{'android-branch-st': st.branch}">
++    <button type="button" @click="ttStation = st.n">{{ stNameStr(st.n) }}</button>
++    <span v-if="isDeferred(st.n, ttLine)" class="deferred-tag">{{ t('tt.deferred') }}</span>
++  </li>
++</ol>
++<div v-if="!androidLineDiagram" class="tt-station" v-for="st in ttLineStationFiltered"''')
++
++checked_replace("} else if (t === 'timetable') {", """} else if (t === 'notes') {
++                this.tab = 'notes';
++                this.showStations = this.showMore = this.showTransfer = this.showTimetable = false;
++              } else if (t === 'timetable') {""")
++checked_replace("goBack() {", """goBack() {
++              if (this.androidSpeedOpen) { this.androidCloseSpeed(); return true; }
++              if (this.tab === 'notes') { this.setTab('transfer'); return true; }""")
++checked_replace("data() {", """data() {""")
++data_marker = re.search(r"data\(\) \{\s*return \{", html)
++if not data_marker:
++    raise ValueError("Vue state declaration not found")
++end = data_marker.end()
++html = html[:end] + r"""
++    androidSpeedOpen: false,
++    androidSpeedValue: null,
++    androidSpeedStatus: '',
++    androidGeo: null,
++    androidGeoZoom: 1,
++    androidGeoSelected: '',
++    androidGeoMessage: '',
++    androidLineDiagram: false,
++    androidTTDay: new Date().getDay() === 0 || new Date().getDay() === 6 ? 'e' : 'w',
++    androidFullTT: null,
++    androidNoteText: '',
++    androidNoteError: '',
++    androidNotePlan: null,
++    androidNoteEntries: (function () {
++      try {
++        const entries = JSON.parse(localStorage.getItem('metro-android-notes') || '[]');
++        return Array.isArray(entries) ? entries.filter(e => e && typeof e.city === 'string' &&
++          Array.isArray(e.stations) && e.stations.every(s => typeof s === 'string')).slice(0, 80) : [];
++      } catch (_) { return []; }
++    })(),
++""" + html[end:]
++checked_replace("</head>", """<style>
++#android-speedometer {
++  position: fixed; inset: 0; z-index: 99926; overflow: auto; padding: 16px 16px 90px;
++  color: #1c1c1e; background: #f2f2f7;
++}
++html.dark #android-speedometer { color: #f5f5f7; background: #17171a; }
++.android-speed-head { display: flex; gap: 8px; align-items: center; }
++.android-speed-head button { min-width: 44px; min-height: 44px; font: inherit; }
++#android-speedometer output { display: block; margin: 28px 0; font-size: 68px; font-variant-numeric: tabular-nums; }
++#android-speedometer output small { font-size: 18px; }
++.android-speed-entry { width: 100%; border: 0; background: none; text-align: left; font: inherit; }
++#android-geo-toggle {
++  position: fixed; top: max(55px, calc(env(safe-area-inset-top) + 47px));
++  right: 12px; z-index: 99921; min-height: 40px; padding: 0 12px;
++  border: 1px solid #8886; border-radius: 999px; color: #16181b; background: #fff;
++}
++html.dark #android-geo-toggle { color: #fff; background: #27292d; }
++#android-map-export {
++  position: fixed; top: max(55px, calc(env(safe-area-inset-top) + 47px));
++  left: 12px; z-index: 99921; min-height: 40px; padding: 0 12px;
++  border: 1px solid #8886; border-radius: 999px; color: #16181b; background: #fff;
++}
++html.dark #android-map-export { color: #fff; background: #27292d; }
++
++#android-geo-map {
++  position: fixed; inset: 105px 0 78px; z-index: 99919;
++  display: flex; flex-direction: column; color: #1c2025; background: #f3f4f6;
++}
++html.dark #android-geo-map { color: #f3f4f6; background: #191b1e; }
++.android-geo-scroll { overflow: auto; flex: 1; min-height: 0; touch-action: pan-x pan-y pinch-zoom; }
++.android-geo-scroll svg { min-width: 100%; min-height: 100%; }
++.android-geo-scroll circle { fill: white; stroke: #31353a; stroke-width: 2; cursor: pointer; }
++.android-geo-scroll circle.selected { fill: #ffe058; }
++.android-geo-route { stroke: #e4592c; }
++.android-geo-head { margin: 6px 12px; display: flex; justify-content: space-between; align-items: center; }
++.android-geo-zoom { display: flex; }
++.android-geo-zoom button { min-width: 44px; min-height: 40px; font: inherit; cursor: pointer; }
++.android-geo-station, #android-geo-message { margin: 8px; font-weight: 600; }
++#android-geo-message { position: fixed; top: 105px; right: 12px; background: #f2f2f7; padding: 8px; z-index: 99921; }
++#android-notes {
++  position: fixed; inset: 0; padding: 18px 16px 105px;
++  overflow: auto; z-index: 99925; background: #f2f2f7; color: #1c1c1e;
++}
++html.dark #android-notes { background: #17171a; color: #f5f5f7; }
++#android-notes textarea {
++  box-sizing: border-box; display: block; width: 100%; margin: 8px 0;
++  border: 1px solid #8e8e93; border-radius: 12px; padding: 12px;
++  color: inherit; background: transparent; font: inherit;
++}
++#android-notes button, .android-timetable-entry {
++  min-height: 44px; padding: 8px 12px; margin: 4px; font: inherit;
++  border: 1px solid currentColor; border-radius: 14px;
++  color: inherit; background: transparent;
++}
++.android-notes-actions, .android-note-entry { display: flex; flex-wrap: wrap; gap: 8px; }
++#android-notes li { margin-bottom: 12px; }
++.android-timetable-entry { align-self: start; position: relative; margin-left: 16px; }
++.android-full-timetable { margin: 12px 16px; padding: 12px; border: 1px solid #8886; border-radius: 16px; }
++.android-full-timetable summary, .android-full-timetable label { display: revert; padding: 8px 0; cursor: pointer; }
++.android-full-timetable p { line-height: 1.7; }
++.android-diagram-toggle, .android-line-diagram button {
++  font: inherit; min-height: 44px; color: inherit; background: transparent; border: 0;
++  text-align: left; cursor: pointer;
++}
++.android-line-diagram { margin: 8px 16px; padding: 0 0 0 18px; list-style: none; }
++.android-line-diagram li { position: relative; padding-left: 16px; border-left: 4px solid var(--android-line-color); }
++.android-line-diagram li::before { content: ''; position: absolute; top: 17px; left: -8px;
++  width: 8px; height: 8px; border: 2px solid var(--android-line-color); border-radius: 50%; background: #fff; }
++.android-line-diagram .android-branch-st { margin-left: 12px; border-left-style: dashed; }
++</style>
++</head>""")
++# The pinned web sheet still calls a removed iOS layout bridge when
++# opening some settings pages. Android renders all time controls inline.
++html = html.replace("Math.min(4, 8192 / Math.max(w, h))", "Math.min(3, 4096 / Math.max(w, h))")
++html = html.replace("self.reportTimeFrame();",
++                    "if (typeof self.reportTimeFrame === 'function') self.reportTimeFrame();")
++
++index.write_text(html, encoding="utf-8")
++print(f"Android overlay: adjustable glass plus {len(local_maps)} bundled city SVGs")
+diff --git a/tools/android_speed.html b/tools/android_speed.html
+new file mode 100644
+index 0000000..245b909
+--- /dev/null
++++ b/tools/android_speed.html
+@@ -0,0 +1,11 @@
++<section v-if="tab === 'more' && androidSpeedOpen" id="android-speedometer">
++  <div class="android-speed-head">
++    <button type="button" @click="androidCloseSpeed" :aria-label="t('search.cancel')">‹</button>
++    <h2>{{ lang === 'en' ? 'Speedometer' : '速度计' }}</h2>
++  </div>
++  <output :aria-label="lang === 'en' ? 'Recorded speed' : '当前速度'">
++    {{ androidSpeedValue === null ? '—' : androidSpeedValue.toFixed(1) }} <small>km/h</small>
++  </output>
++  <p role="status">{{ androidSpeedStatus }}</p>
++  <p>{{ lang === 'en' ? 'Uses on-device satellite location. Tunnels can interrupt readings.' : '速度来自手机定位；进隧道后可能读不到，不会用估算值充数。' }}</p>
++</section>
+diff --git a/tools/android_timetable.html b/tools/android_timetable.html
+new file mode 100644
+index 0000000..34ee924
+--- /dev/null
++++ b/tools/android_timetable.html
+@@ -0,0 +1,24 @@
++<details class="android-full-timetable" v-if="city === 'bj'"
++  @toggle="$event.target.open && androidLoadFullTimetable()">
++  <summary>{{ lang === 'en' ? 'Full-day timetable' : '全天时刻表' }}</summary>
++  <p v-if="androidFullTT === null">{{ lang === 'en' ? 'Loading…' : '加载中…' }}</p>
++  <p v-else-if="!androidFullTT[ttStation]">{{ t('tt.nodata') }}</p>
++  <template v-else>
++    <label>
++      {{ lang === 'en' ? 'Service day' : '运行日' }}
++      <select v-model="androidTTDay">
++        <option value="w">{{ lang === 'en' ? 'Weekday' : '工作日' }}</option>
++        <option value="e">{{ lang === 'en' ? 'Weekend' : '周末' }}</option>
++      </select>
++    </label>
++    <template v-for="(directions, lineKey) in androidFullTT[ttStation]" :key="lineKey">
++      <details v-for="(entry, direction) in directions" :key="direction">
++        <summary>{{ lineName(lineKey + '号线', lineKey) }} · {{ stNameStr(direction) }}</summary>
++        <p v-if="entry[androidTTDay] && entry[androidTTDay].length">
++          {{ entry[androidTTDay].map(androidTTFormat).join(' · ') }}
++        </p>
++        <p v-else>{{ t('tt.nodata') }}</p>
++      </details>
++    </template>
++  </template>
++</details>
+diff --git a/tools/patch_android.py b/tools/patch_android.py
+index 98a6221..1757f3c 100644
+--- a/tools/patch_android.py
++++ b/tools/patch_android.py
+@@ -26,6 +26,7 @@ Fails loudly if an expected pattern is missing.
+ """
+ import pathlib
+ import re
++import shutil
+ 
+ root = pathlib.Path("android")
+ 
+@@ -180,6 +181,10 @@ if "android.permission.INTERNET" not in mtext:
+ # only ever verified with it off by inheritance, not by need. If the
+ # WebView shows a black/white screen on device with Impeller on,
+ # re-add the meta-data here to fall back to Skia.
++if "android.permission.POST_NOTIFICATIONS" not in mtext:
++    mtext = mtext.replace("<application",
++        '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
++        '    <application', 1)
+ manifest.write_text(mtext, encoding="utf-8")
+ print("patch_android: applicationId, label and permissions set")
+ 
+@@ -204,7 +209,31 @@ assert n_pkg == 1, "MainActivity package line not rewritten"
+ dest_dir = kt_root / "com" / "andytransport" / "metro"
+ dest_dir.mkdir(parents=True, exist_ok=True)
+ dest = dest_dir / "MainActivity.kt"
++ktext, n_main = re.subn(
++    r"class MainActivity\s*:\s*FlutterActivity\(\s*\)\s*(?:\{\s*\})?",
++    """class MainActivity : FlutterActivity() {
++    private val mapFileExport by lazy { MapFileExport(this) }
++
++    override fun configureFlutterEngine(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
++        super.configureFlutterEngine(flutterEngine)
++        TripNotification(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)
++        mapFileExport.register(flutterEngine.dartExecutor.binaryMessenger)
++    }
++
++    @Suppress("DEPRECATION")
++    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
++        if (!mapFileExport.onActivityResult(requestCode, resultCode, data)) {
++            super.onActivityResult(requestCode, resultCode, data)
++        }
++    }
++}
++""", ktext, count=1,
++)
++assert n_main == 1, "MainActivity Flutter registration not found"
+ dest.write_text(ktext, encoding="utf-8")
++for filename in ("TripNotification.kt", "MapFileExport.kt"):
++    shutil.copyfile(pathlib.Path(__file__).with_name(filename), dest_dir / filename)
++
+ if dest.resolve() != src.resolve():
+     src.unlink()
+ print("patch_android: MainActivity moved to com.andytransport.metro")
+diff --git a/tools/prepare_train_icons.py b/tools/prepare_train_icons.py
+new file mode 100644
+index 0000000..c610ea5
+--- /dev/null
++++ b/tools/prepare_train_icons.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""Decode the exact train artwork mapped by the pinned iOS build."""
++import base64
++import json
++from pathlib import Path
++import re
++import sys
++
++repo, assets = map(Path, sys.argv[1:3])
++build = (repo / "build.sh").read_text(encoding="utf-8")
++mapping = {
++    dest + ".png": source
++    for line in build.splitlines()
++    if line.startswith("for pair in ") and ":TrainIcon" in line
++    for source, dest in re.findall(r"([\w-]+):(TrainIcon[\w-]+)", line)
++}
++mapping.update(dict(re.findall(
++    r"(TrainIcon[\w-]+\.png)'[^\n]*?'app/train-icon-([\w-]+)\.b64'", build
++)))
++catalog = json.loads((repo / "web" / "trains.json").read_text(encoding="utf-8"))
++referenced = {
++    item["img"]
++    for city in catalog["cities"]
++    for item in city.get("trains", [])
++    if re.fullmatch(r"TrainIcon[\w-]+\.png", item.get("img", ""))
++}
++if not referenced or not referenced <= mapping.keys():
++    raise ValueError(f"Missing pinned iOS train artwork: {sorted(referenced - mapping.keys())}")
++for name in sorted(referenced):
++    source = repo / "app" / f"train-icon-{mapping[name]}.b64"
++    encoded = b"".join(source.read_bytes().split())
++    data = base64.b64decode(encoded, validate=True)
++    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
++        raise ValueError(f"Not a PNG: {source.name}")
++    (assets / name).write_bytes(data)
++print(f"Packed {len(referenced)} iOS train illustrations; catalog updated {catalog.get('updated')}")
+diff --git a/tools/prepare_web.sh b/tools/prepare_web.sh
+index 764f4ae..7a1e534 100644
+--- a/tools/prepare_web.sh
++++ b/tools/prepare_web.sh
+@@ -5,22 +5,24 @@
+ set -e
+ cd "$(dirname "$0")/.."
+ 
+-SRC="${SUBWAY_MOTION_DIR:-/tmp/Subway-motion}"
+-# Android is a test build (1.0.0test3) and tracks the iOS TEST branch
+-# (user, 2026-11-22: the Android side syncs the iOS test version's
+-# updates - Structure tab, second-round station diagrams, second
+-# Douyin author). Set SUBWAY_MOTION_BRANCH=main to build from the
+-# formal line again.
+-BRANCH="${SUBWAY_MOTION_BRANCH:-test/structure}"
++# Pin the upstream snapshot so CI cannot silently package old test/structure data.
++REF="${SUBWAY_IOS_REF:-8f12a0dc13d9fabef303928cea9db70e85c8a35d}"
++if ! [[ "$REF" =~ ^[a-f0-9]{40}$ ]]; then
++  echo "SUBWAY_IOS_REF must be a full commit SHA" >&2
++  exit 2
++fi
++SRC="${SUBWAY_MOTION_DIR:-${RUNNER_TEMP:-/tmp}/Subway-Lite-$REF}"
+ if [ ! -d "$SRC/web" ]; then
+-  git clone --depth 1 --branch "$BRANCH" https://github.com/Andy-transport/Subway-Tools.git "$SRC"
++  git init -q "$SRC"
++  git -C "$SRC" fetch --depth 1 https://github.com/Andy-transport/Subway-Lite.git "$REF"
++  git -C "$SRC" checkout --detach FETCH_HEAD
+ fi
+-
+-# Structure diagrams were removed upstream (iOS 26A40) and replaced
+-# by the construction map （建设图）; Android followed on 2026-12-13
+-# (alignment batch 3). build_offline.py no longer inlines a structure
+-# index, and strip_apple_features.py asserts the structure tokens are
+-# gone and the construction-map entry survived.
++ACTUAL="$(git -C "$SRC" rev-parse HEAD)"
++if [ "$ACTUAL" != "$REF" ]; then
++  echo "Expected iOS $REF, but $SRC contains $ACTUAL" >&2
++  exit 2
++fi
++echo "iOS source: $ACTUAL"
+ 
+ (cd "$SRC/web" && python3 build_offline.py)
+ 
+@@ -30,30 +32,34 @@ cp "$SRC/web/offline/vue.global.prod.js" assets/web/
+ cp "$SRC/web/offline/hammer.min.js" assets/web/
+ cp "$SRC/web/offline/svg-pan-zoom.js" assets/web/
+ cp "$SRC/web/offline/MTR2.8.0.pdf" assets/web/
++cp "$SRC/web/offline/THIRD-PARTY-LICENSES.txt" assets/web/
+ # trains.json is fetched relative to the page by the web core; its first
+ # fallback is the iOS repo's raw file, so bundling it keeps Android fully
+ # offline too.
+ cp "$SRC/web/trains.json" assets/web/trains.json
+ 
+ python3 tools/strip_apple_features.py assets/web/index.html
++python3 tools/android_overlay.py "$SRC/web" assets/web "$ACTUAL"
++python3 tools/prepare_train_icons.py "$SRC" assets/web
+ ls -lh assets/web/
+ 
+-# Native map rasters (route 2): the repo stores them base64-encoded
+-# under tools/maps_b64/ (the push tooling is text-only); decode them
+-# into the asset directory next to the committed maps.json manifest.
+-mkdir -p assets/maps
+-for b in tools/maps_b64/*.b64; do
+-  name="$(basename "$b" .b64)"
+-  base64 -d "$b" > "assets/maps/$name"
+-done
+-ls -lh assets/maps/
+-
+-# Hybrid-zoom tiles (8192 px renders cut into 1024 px tiles), same
+-# base64 storage convention under tools/maps_b64_t2/.
++# Keep the optional Android raster packs out of 26C33 when upstream
++# does not expose the native-map guards. Shipping both copies wastes
++# ~43 MB and previously caused double rendering.
+ mkdir -p assets/maps/t2
+-for b in tools/maps_b64_t2/*.b64; do
+-  [ -e "$b" ] || continue
+-  name="$(basename "$b" .b64)"
+-  base64 -d "$b" > "assets/maps/t2/$name"
+-done
+-ls assets/maps/t2/ | wc -l
++find assets/maps -maxdepth 2 -type f -name '*.webp' -delete
++if grep -q 'nativeMapActive()' assets/web/index.html &&
++   grep -q '_nativeMapSvgSource()' assets/web/index.html; then
++  for b in tools/maps_b64/*.b64; do
++    [ -e "$b" ] || continue
++    name="$(basename "$b" .b64)"
++    base64 -d "$b" > "assets/maps/$name"
++  done
++  for b in tools/maps_b64_t2/*.b64; do
++    [ -e "$b" ] || continue
++    name="$(basename "$b" .b64)"
++    base64 -d "$b" > "assets/maps/t2/$name"
++  done
++else
++  echo "Vector-first build: skipping Android raster packs"
++fi
+diff --git a/tools/scaffold_android.sh b/tools/scaffold_android.sh
+index 7ddb89c..4a44480 100644
+--- a/tools/scaffold_android.sh
++++ b/tools/scaffold_android.sh
+@@ -4,19 +4,21 @@
+ # The generated folder contains binary files (gradle wrapper jar, icon
+ # PNGs) that are never committed; generating it here keeps the repo
+ # text-only and always in sync with the Flutter version in use. Our own
+-# lib/ and pubspec.yaml are moved aside first and restored afterwards,
+-# because flutter create would otherwise overwrite lib/main.dart.
++# app source remains untouched; only the generated Android platform is copied back.
+ set -e
+ cd "$(dirname "$0")/.."
+ 
+-mv lib /tmp/app-lib
+-mv pubspec.yaml /tmp/app-pubspec.yaml
+-flutter create --platforms=android --project-name subway_tools --org com.andytransport .
+-rm -rf lib
+-mv /tmp/app-lib lib
+-mv /tmp/app-pubspec.yaml pubspec.yaml
++scratch="$(mktemp -d)"
++trap 'rm -rf "$scratch"' EXIT
++# Generate in isolation: Flutter must not overwrite the app source or
++# tests, even if SDK or dependency setup fails.
++flutter create --no-pub --platforms=android --project-name subway_tools --org com.andytransport "$scratch/subway_tools"
++if [ -e android ]; then
++  mv android "$scratch/previous-android"
++fi
++cp -a "$scratch/subway_tools/android" .
+ python3 tools/patch_android.py
+ # Launcher icons from the user's artwork (tools/icon_master.b64).
+-python3 -m pip install --break-system-packages --quiet pillow 2>/dev/null \
+-  || python3 -m pip install --user --quiet pillow
++python3 -c "import PIL" >/dev/null 2>&1 \
++  || python3 -m pip install --break-system-packages --quiet pillow
+ python3 tools/make_icons.py
+diff --git a/tools/strip_apple_features.py b/tools/strip_apple_features.py
+index 11216cc..6139af4 100644
+--- a/tools/strip_apple_features.py
++++ b/tools/strip_apple_features.py
+@@ -531,6 +531,12 @@ SHIM = """<script>
+   ['tabChanged', 'cityChanged', 'themeState', 'langChanged', 'openURL', 'requestLocation', 'requestLocationPermission'].forEach(function (n) {
+     window.webkit.messageHandlers[n] = { postMessage: function (m) { send(n, m); } };
+   });
++  window.webkit.messageHandlers.mapFileExport = {
++    postMessage: function (m) { send('androidMapExport', m); }
++  };
++  window.webkit.messageHandlers.liveActivity = {
++    postMessage: function (m) { send('androidTrip', m); }
++  };
+   window.flutter_inappwebview = {
+     callHandler: function (name, m) { send(name, m); return Promise.resolve(null); }
+   };
+@@ -770,23 +776,10 @@ html = html[:insert_at] + "\n" + SHIM + html[insert_at:]
+ assert html.count("_metroAndroidShim") == 1, "shim not inserted exactly once"
+ assert html.count("window._metroSetSystemDark = function") == 1, "theme shim not inserted exactly once"
+ 
+-# 12. Native map opt-in guards (2026-12-18): the stage-0 pilot
+-# defaulted ON and lagged the whole app on device (full-size
+-# raster decode + web SVG rendering stacked under the overlay +
+-# overlay covering the transfer page at launch). The switch must
+-# stay default OFF (only an explicit '1' enables), and the page
+-# must keep skipping fillMapPane/autoDownload while the overlay
+-# is active, or the double render returns silently.
+-assert "localStorage.getItem('metro-native-map') === '1'" in html, \
+-    "native map switch is not default-off"
+-assert "localStorage.getItem('metro-native-map') !== '0'" not in html, \
+-    "native map switch regressed to default-on"
+-for _tok in ("nativeMapActive()", "nativeMapShellChanged()",
+-             "window._metroNativeMapKeys", "_nativeMapSvgSource()"):
+-    assert _tok in html, f"native-map guard missing: {_tok}"
+-assert html.count("if (this.nativeMapActive())") >= 4, \
+-    "native-map fill/download guards missing"
+-print("native map: default off + double-render guards present")
++# Android's optional raster overlay existed only in the older Android
++# source branch. Do not demand Android-only hooks from the iOS snapshot.
++# android_overlay.py supplies bundled vector maps instead; Dart does not
++# activate rasters until those hooks are present and the user opts in.
+ 
+ path.write_text(html, encoding="utf-8")
+ print(
