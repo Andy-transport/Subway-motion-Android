@@ -1,79 +1,82 @@
 name: Build Android APK
-
-
-
-
 on:
   workflow_dispatch:
-
-
-
-
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-
-
-
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-
-
-
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           flutter-version: 3.50.1
           channel: stable
           cache: true
-
-
-
-
-      - name: Scaffold Android platform (generated, never committed)
-        run: bash tools/scaffold_android.sh
-
-
-
-
-      - name: Prepare web assets from Subway-motion
-        run: bash tools/prepare_web.sh
-
-
-
-
-      - name: Install dependencies
-        run: flutter pub get
-
-
-
-
-      - name: Restore signing key
-        run: echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/release.p12"
-
-      - name: Build release APK
+      - name: Apply reviewed 26C33 source changes
+        run: |
+          echo '3b96b7a008e4eea619d62440366ada3a6344c3be3d0ab3d4f385256aee1ca4fc  android-26c33-source.patch' | sha256sum -c -
+          git apply --check android-26c33-source.patch
+          git apply android-26c33-source.patch
+      - run: bash tools/scaffold_android.sh
+      - run: bash tools/prepare_web.sh
+      - run: flutter pub get --enforce-lockfile
+      - name: Restore repository signing key
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_B64"
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          test -s "$RUNNER_TEMP/release.p12"
+      - name: Build signed ARM64 APK
         env:
           ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.p12
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: subwaytools
-        run: flutter build apk --release
-
-
-
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+        run: |
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          flutter build apk --release --target-platform android-arm64 --build-number "$((1000 + GITHUB_RUN_NUMBER))" --no-pub
+      - name: Verify APK and prepare checksum
+        run: |
+          set -euo pipefail
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          bt="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1 | xargs dirname)"
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/cert.txt"
+          grep -Eq 'Verified using v[23] scheme [(].*[)]: true' "$RUNNER_TEMP/cert.txt"
+          if grep -iFq 'CN=Android Debug' "$RUNNER_TEMP/cert.txt"; then exit 1; fi
+          "$bt/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badge.txt"
+          grep -Fq "package: name='com.andytransport.metro' versionCode='$((1000 + GITHUB_RUN_NUMBER))'" "$RUNNER_TEMP/badge.txt"
+          unzip -tq "$apk"
+          cp "$apk" Subway-Lite-Android-26C33-arm64.apk
+          sha256sum Subway-Lite-Android-26C33-arm64.apk > Subway-Lite-Android-26C33-arm64.apk.sha256
+      - uses: actions/upload-artifact@v4
         with:
-          name: Subway-Lite-Android-1.0.0test3
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: Subway-Lite-Android-26C33-signed
+          path: |
+            Subway-Lite-Android-26C33-arm64.apk
+            Subway-Lite-Android-26C33-arm64.apk.sha256
           if-no-files-found: error
-
-
-
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/android-26c33-release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subway-Lite-Android-26C33-signed
+      - name: Publish verified APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum -c Subway-Lite-Android-26C33-arm64.apk.sha256
+          gh release create v1.0.0-android-26c33 Subway-Lite-Android-26C33-arm64.apk Subway-Lite-Android-26C33-arm64.apk.sha256 --target "$GITHUB_SHA" --latest=false --title 'Subway-Lite Android 26C33 (ARM64)' --notes '正式签名 ARM64 安装包，无需 Google Play。包含路线查询、通长、北京时刻表和新版列车图标。iOS 功能未完全对齐：地图为离线站点地图，灵动岛使用安卓通知替代，折叠屏与真机流畅度未验收。旧调试签名版无法直接覆盖升级，请先备份需要保留的数据。'
