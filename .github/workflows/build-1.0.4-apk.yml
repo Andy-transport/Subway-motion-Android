@@ -29,6 +29,9 @@ jobs:
           echo '698f68f2cf677bc0dd1bf3881115e70b1924920d397b0ad0775edc633b333b65  '"$RUNNER_TEMP/26C36.patch" | sha256sum -c -
           git apply --check "$RUNNER_TEMP/26C36.patch"
           git apply "$RUNNER_TEMP/26C36.patch"
+          grep -Fqx 'version: 1.0.4+1' pubspec.yaml
+          sed -i 's/1[.]0[.]3/1.0.4/g' tools/patch_android.py
+          grep -Fq 'versionName = "1.0.4"' tools/patch_android.py
           node tests/android_via_time_test.cjs
       - run: bash tools/scaffold_android.sh
       - run: bash tools/prepare_web.sh
@@ -52,7 +55,7 @@ jobs:
           ANDROID_KEY_ALIAS: subwaytools
         run: |
           test -n "$ANDROID_KEYSTORE_PASSWORD"
-          flutter build apk --release --target-platform android-arm64 --build-number "$((1200 + GITHUB_RUN_NUMBER))" --no-pub
+          flutter build apk --release --target-platform android-arm64 --build-name 1.0.4 --build-number "$((1200 + GITHUB_RUN_NUMBER))" --no-pub
       - name: Verify APK and prepare checksum
         run: |
           set -euo pipefail
@@ -62,6 +65,7 @@ jobs:
           grep -Eq 'Verified using v[23] scheme [(].*[)]: true' "$RUNNER_TEMP/cert.txt"
           if grep -iFq 'CN=Android Debug' "$RUNNER_TEMP/cert.txt"; then exit 1; fi
           "$bt/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badge.txt"
+          grep "^package:" "$RUNNER_TEMP/badge.txt"
           grep -Fq "package: name='com.andytransport.metro' versionCode='$((1200 + GITHUB_RUN_NUMBER))'" "$RUNNER_TEMP/badge.txt"
           grep -Fq 'certificate SHA-256 digest: 5f1cda09060d86102ad806a7f84b3bf3da28903187af85ca255365ea18857d17' "$RUNNER_TEMP/cert.txt"
           grep -Fq "versionName='1.0.4'" "$RUNNER_TEMP/badge.txt"
