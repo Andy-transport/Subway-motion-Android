@@ -58,7 +58,7 @@ jobs:
           "$bt/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badge.txt"
           grep -Fq "package: name='com.andytransport.metro' versionCode='$((1000 + GITHUB_RUN_NUMBER))'" "$RUNNER_TEMP/badge.txt"
           grep -Fq 'certificate SHA-256 digest: 5f1cda09060d86102ad806a7f84b3bf3da28903187af85ca255365ea18857d17' "$RUNNER_TEMP/cert.txt"
-          grep -Fq "versionName='1.0.1'" "$RUNNER_TEMP/apk-badging.txt"
+          grep -Fq "versionName='1.0.1'" "$RUNNER_TEMP/badge.txt"
           unzip -tq "$apk"
           cp "$apk" Subway-Lite-Android-1.0.1-26C33-arm64.apk
           sha256sum Subway-Lite-Android-1.0.1-26C33-arm64.apk > Subway-Lite-Android-1.0.1-26C33-arm64.apk.sha256
