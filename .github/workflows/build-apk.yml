@@ -25,6 +25,7 @@ jobs:
           echo 'ae784cc842702a8d6e6a501bba2b0ed99c50f84bd6824fb9c5c48a59c99f2a18  Subway-Lite-Android-26C33-Ride-and-Shortcuts-1.0.1.patch' | sha256sum -c -
           git apply --check Subway-Lite-Android-26C33-Ride-and-Shortcuts-1.0.1.patch
           git apply Subway-Lite-Android-26C33-Ride-and-Shortcuts-1.0.1.patch
+          sed -i '1i import "dart:io" show Platform;' lib/main.dart
           node tests/android_via_time_test.cjs
       - run: bash tools/scaffold_android.sh
       - run: bash tools/prepare_web.sh
