@@ -1,0 +1,40 @@
+name: Publish verified Subway Lite Android 1.0.3
+on:
+  push:
+    branches: [android-26c33-release]
+    paths: [.github/workflows/publish-signed-1.0.3.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subway-Lite-Android-1.0.3-26C36-signed
+          run-id: '50572517129'
+          github-token: ${{ github.token }}
+          path: verified
+      - name: Verify exactly the approved APK and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd verified
+          apk=Subway-Lite-Android-1.0.3-26C36-arm64.apk
+          test "$(stat -c '%s' "$apk")" = 39753999
+          printf '%s  %s\n' 7a82eba5478604c0996851db5ed434ba0b83a28405d5304ea946f988d59c65da "$apk" | sha256sum -c -
+          sha256sum "$apk" > "$apk.sha256"
+          unzip -tq "$apk"
+          cat > "$RUNNER_TEMP/notes-1.0.3.md" <<'NOTES'
+          轻地铁 Android 1.0.3（ARM64，签名安装包）。请下载下方 APK，源码压缩包不是安装包。
+
+          - 北京离线站点图增加站名避让，缩放不再把站名堆在一起。
+          - 完整时刻表按小时排列，可切换方向、工作日和双休日，标出计划下一班，并支持保存 PNG。
+          - 修复启动页提前显示底栏、搜索缺少取消和退出行程后残留通知等问题。
+
+          已通过离线回归和签名校验，尚未完成安卓真机复测。
+          NOTES
+          gh release create v1.0.3-android-26c36 "$apk" "$apk.sha256" --target 38b10be88301a64aad457884690bd91d6b3acce4 --latest=true --title '轻地铁 Android 1.0.3（26C36）' --notes-file "$RUNNER_TEMP/notes-1.0.3.md"
