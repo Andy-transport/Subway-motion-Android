@@ -1,0 +1,35 @@
+name: Publish signed Subway Lite 1.0.2
+on:
+  push:
+    branches: [android-26c33-release]
+    paths: [.github/workflows/publish-signed-1.0.2.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'Andy-transport/Subway-motion-Android' && github.ref == 'refs/heads/android-26c33-release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subway-Lite-Android-1.0.2-26C35-signed
+          run-id: '50566020570'
+          github-token: ${{ github.token }}
+          path: release-files
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Andy-transport/Subway-motion-Android
+        working-directory: release-files
+        run: |
+          set -euo pipefail
+          apk=Subway-Lite-Android-1.0.2-26C35-arm64.apk
+          tag=v1.0.2-android-26c35
+          echo "baf507c2652bd20c68ec8503c33beb0980af772066d3a505e4afabee02208c7b  $apk" | sha256sum -c -
+          sha256sum -c "$apk.sha256"
+          unzip -tq "$apk"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" "$apk" "$apk.sha256" --target cb3ed1acfabb3e09c8351d1db5b1fa827ed2718e --latest=true --title 'Subway Lite Android 1.0.2 (26C35, ARM64)' --notes '轻地铁 Android 1.0.2，基于 iOS 26C35。正式签名 ARM64 安装包，无需 Google Play；可覆盖此前同签名的正式版。更新离线地图与车型数据，补齐沈阳 1 号线大小交路，改进返回及车型检索，支持 Android 16 实时通知（显示样式由系统决定）。已通过打包和签名校验，未完成真机验收。'
+          fi
+          gh release view "$tag" --json isDraft,assets --jq '.isDraft == false and ([.assets[].name] | index("Subway-Lite-Android-1.0.2-26C35-arm64.apk") != null)' | grep -Fx true
