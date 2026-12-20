@@ -1,0 +1,41 @@
+name: Publish verified Subway Lite Android 1.0.4 test APK
+on:
+  push:
+    branches: [android-26c33-release]
+    paths: [.github/workflows/publish-signed-1.0.4.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subway-Lite-Android-1.0.4-26C36-signed
+          run-id: '50576739068'
+          github-token: ${{ github.token }}
+          path: verified
+      - name: Verify the APK and publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd verified
+          apk=Subway-Lite-Android-1.0.4-26C36-arm64.apk
+          test "$(stat -c '%s' "$apk")" = 39759075
+          printf '%s  %s\n' ad0b79476ce1c4d1ae9ac1d0f0c6f9bca8ed7bbd43ce82a238d39998d2e091d8 "$apk" | sha256sum -c -
+          sha256sum "$apk" > "$apk.sha256"
+          unzip -tq "$apk"
+          cat > "$RUNNER_TEMP/notes-1.0.4.md" <<'NOTES'
+          轻地铁 Android 1.0.4 签名测试包（ARM64）。请下载下方 APK，不要下载源码 ZIP。1.0.3 仍保留为正式版。
+
+          - 新街口定位对准配线图站台，优化了配线图缩放。
+          - 启动图不裁剪，统一圆形玻璃返回键，车型缩略图去掉灰底。
+          - 车型详情可主动调用系统相机或从相册选取照片，按车型存成记录，可在 App 内删除。App 不会把这些记录上传到服务端。官网政策的照片说明尚待同步。
+          - 设置中的隐私政策入口直达官网，断网时显示本机版。
+
+          已验证签名和文件完整性；真机拍照与缩放仍待复测。
+          NOTES
+          gh release create v1.0.4-android-26c36 "$apk" "$apk.sha256" --target f26fee327f5d8b337f17b93e8b588cad8f5ffb86 --prerelease --latest=false --title '轻地铁 Android 1.0.4 签名测试版（26C36）' --notes-file "$RUNNER_TEMP/notes-1.0.4.md"
